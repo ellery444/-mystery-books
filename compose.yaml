@@ -1,0 +1,2948 @@
+# 日推盲盒 | 一位主持人、5 或 6 位选手 | 单文件部署
+# 本文件内含完整游戏、测试、示例题和 HTTPS 反向代理。只需上传这一个文件。
+# 服务器需要 Docker、BuildKit 和较新的 Docker Compose（建议 v2.24 或更高版本）。
+# 为游戏子域名添加指向服务器的 A 记录，确保 TCP 80 和 443 可用。不要开放 8787。
+# 进入本文件所在目录运行下列命令，先将 books.example.com 替换为自己的域名。
+#   export DOMAIN=books.example.com
+#   docker compose config --quiet
+#   docker compose up -d --build
+#   docker compose exec game node server.js --key
+# 将密钥私发给主持人。主持人用该密钥进入网址，点击“邀请”发送选手链接。
+# 每次重启都会生成新的主持人密钥。对局保存在 game_data 卷中，请勿删除。
+# 重新登录终端后再次执行 export DOMAIN=你的域名，或将 DOMAIN 写入服务器本地的 .env 文件。
+# 编辑时请注意，源码中的美元符号按 Compose 规则双写，构建时恢复为单个字符。
+name: mystery-books
+services:
+  game:
+    restart: unless-stopped
+    environment:
+      PUBLIC_ORIGIN: "https://${DOMAIN:?请先设置游戏域名 DOMAIN}"
+      CONTAINER_PROXY: "1"
+    volumes:
+      - game_data:/app/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    networks: [backend]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=16m"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+      start_period: 5s
+    build:
+      context: .
+      dockerfile_inline: |
+        # syntax=docker/dockerfile:1
+        FROM node:24-alpine
+        WORKDIR /app
+        RUN mkdir -p /app/data && chown node:node /app/data && chmod 700 /app/data
+        COPY <<'BOOK_FILE_END' /app/server.js
+        'use strict';
+        const fs = require('node:fs');
+        const {isIP} = require('node:net');
+        const path = require('node:path');
+        const http = require('node:http');
+        const crypto = require('node:crypto');
+        const QRCode = require('./vendor/QRCode');
+        const Game = require('./game');
+        const sample = require('./sample.json');
+        const base = path.join(__dirname,'public');
+        const alphabet='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        const randomCode = n => Array.from({length:n},()=>alphabet[crypto.randomInt(alphabet.length)]).join('');
+        const roomCode = () => randomCode(10);
+        const newToken = () => crypto.randomBytes(24).toString('hex');
+        // Only a trusted, configured HTTPS origin is used to generate invitations.
+        // Without a public URL the server is for loopback-only development.
+        function publicOrigin(value) {
+          if(!value) return '';
+          const u=new URL(value);
+          if(u.protocol!=='https:' || u.username || u.password || u.pathname!=='/' || u.search || u.hash ||
+             u.hostname.length>180 || !u.hostname.includes('.') || u.hostname==='books.example.com')
+            throw Error('请设置有效的 HTTPS 域名，例如 https://books.你的域名，不要加路径。');
+          return u.origin;
+        }
+        function qr(url) {
+          const q=new QRCode(0,0);
+          q.addData(url); q.make();
+          const n=q.getModuleCount()+8;
+          let d='';
+          for(let y=4;y<n-4;y++) for(let x=4;x<n-4;x++)
+            if(q.isDark(y-4,x-4)) d+='M'+x+' '+y+'h1v1h-1z';
+          return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 '+n+' '+n+'" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/><path fill="#142334" d="'+d+'"/></svg>';
+        }
+        function makeKey() {return [randomCode(4),randomCode(4),randomCode(4)].join('-');}
+        const dir=path.join(__dirname,'data');
+        const keyFile=path.join(dir,'host-key.txt');
+        function storeKey(key) {
+          if(!key) { fs.rmSync(keyFile,{force:true}); return; }
+          fs.mkdirSync(dir,{recursive:true,mode:0o700});
+          fs.writeFileSync(keyFile+'.tmp',key+'\n',{mode:0o600});
+          fs.renameSync(keyFile+'.tmp',keyFile);
+        }
+        function createServer(file=path.join(dir,'room.json'),initialKey=makeKey(),onKey=()=>{}, originValue='') {
+          const origin=publicOrigin(originValue);
+          let loginKey=initialKey.replaceAll('-','');
+          let hostToken=null;
+          const instance=newToken().slice(0,12);
+          const persist = next=>{
+            if(!file) return;
+            fs.mkdirSync(path.dirname(file),{recursive:true,mode:0o700});
+            fs.writeFileSync(file+'.tmp',JSON.stringify(next),{mode:0o600});
+            fs.renameSync(file+'.tmp',file);
+          };
+          let room = file && fs.existsSync(file) ? JSON.parse(fs.readFileSync(file,'utf8')) :
+            {code:roomCode(), rev:1, game:Game.fresh()};
+          if(!room.game || !room.code || !Array.isArray(room.game.players)) throw Error('房间存档无效，请先备份 data 文件夹。');
+          if(!/^[A-Z2-9]{10}$$/.test(room.code)) room.code=roomCode();
+          persist(room);
+          const failed=new Map();
+          const cache=new Map();
+          const assets={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/logo.svg':'logo.svg'};
+          const server=http.createServer(async(req,res)=>{
+            const route=req.url.split('?')[0];
+            const port=server.address().port;
+            const expectedOrigin=origin || 'http://127.0.0.1:'+port;
+            const reply=(status, data, format='application/json')=>{
+              res.writeHead(status,{
+                'Content-Type':format+'; charset=utf-8','Cache-Control':'no-store',
+                'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
+                'Content-Security-Policy':"default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+              });
+              res.end(format==='application/json'?JSON.stringify(data):data);
+            };
+            const fail=(status,error)=>reply(status,{error});
+            try {
+              if(req.method==='GET' && Object.hasOwn(assets,route)) {
+                const name=assets[route];
+                const type={css:'text/css',js:'text/javascript',html:'text/html',svg:'image/svg+xml'}[name.split('.').pop()];
+                return reply(200,fs.readFileSync(path.join(base,name)),type);
+              }
+              if(req.method!=='POST' || route!=='/api') return fail(404,'找不到页面。');
+              if(req.headers['x-miye']!=='1'||req.headers['content-type']!=='application/json'||
+                req.headers.origin!==expectedOrigin || (origin && req.headers['x-forwarded-proto']!=='https'))
+                return fail(403,'请从正确的游戏网址重新打开。');
+              let raw='', size=0;
+              req.setEncoding('utf8');
+              for await (const chunk of req) {
+                size+=Buffer.byteLength(chunk);
+                if(size>32768) return fail(413,'输入内容过长。');
+                raw+=chunk;
+              }
+              const b=JSON.parse(raw);
+              if(!b||typeof b!=='object') return fail(400,'请求格式错误。');
+              // The supplied Caddy configuration overwrites this header on every request.
+              const forwarded=req.headers['x-real-ip'];
+              const ip=origin && typeof forwarded==='string' && isIP(forwarded) ? forwarded : req.socket.remoteAddress;
+              if(failed.size>=2048) {
+                for(const [key,entry] of failed) if(entry.expires<=Date.now())failed.delete(key);
+                if(failed.size>=2048)failed.delete(failed.keys().next().value);
+              }
+              const attempt=failed.get(ip);
+              const throttled=attempt?.expires>Date.now() && attempt.n>=15;
+              const strike=()=>failed.set(ip,attempt?.expires>Date.now()?{...attempt,n:attempt.n+1}:{n:1,expires:Date.now()+30000});
+              let token=typeof b.token==='string'?b.token:'';
+              const me=room.game.players.findIndex(p=>p?.token===token);
+              const login=b.action==='login';
+              if(b.action==='invite') return fail(404,'请由主持人发送房间链接。');
+              if(login) {
+                if(throttled) return fail(429,'尝试过多，请稍后重试。');
+                const input=typeof b.key==='string'?b.key.toUpperCase().replace(/[-\s]/g,''):'';
+                if(!loginKey || input!==loginKey) {
+                  strike();
+                  return fail(403,'密钥无效或已使用。请联系开服人。');
+                }
+                onKey(null);
+                loginKey=null;
+                hostToken=newToken();
+                token=hostToken;
+              }
+              const admin=!!hostToken && token===hostToken;
+              if(b.admin && !admin) return fail(401,'主持人登录已过期，请用新的密钥登录。');
+              if(b.action==='logout' && admin) {
+                const key=makeKey();
+                onKey(key);
+                hostToken=null; loginKey=key.replaceAll('-','');
+                return reply(200,{logout:true});
+              }
+              if(!admin && me===-1 && b.code!==room.code) {
+                if(throttled) return fail(429,'尝试过多，请稍后重试。');
+                strike();
+                return fail(401,'房间号有误，请重新扫码或输入十位房间号。');
+              }
+              if(b.action==='state' && b.rev===room.rev && b.instance===instance) return reply(200,{same:true});
+              if(b.action!=='state' && !login) {
+                const next=structuredClone(room);
+                try {
+                  if(b.action==='join' && !admin) {
+                    if(me!==-1) return fail(409,'你已入座。');
+                    token=newToken();
+                    Game.join(next.game,b.index,b.name,token);
+                  } else {
+                    if(b.rev!==room.rev || b.instance!==instance) return fail(409,'局面已更新，请确认后再操作。');
+                    if(admin) {
+                      Game.host(next.game,b.action,b);
+                      if(b.action==='reset' && !b.keep) next.code=roomCode();
+                    } else {
+                      if(b.action!=='play' || me===-1) return fail(403,'请先入座。');
+                      Game.play(next.game,me,b);
+                    }
+                  }
+                } catch(err) { return fail(400,err.message); }
+                next.rev++;
+                persist(next);
+                room=next;
+              }
+              const state=Game.view(room.game,token,admin);
+              const result={...state,admin,code:room.code,rev:room.rev,instance};
+              if(b.action==='join'||login) result.token=token;
+              if(admin) {
+                result.sample=sample;
+                const link=expectedOrigin+'/#'+room.code;
+                if(!cache.has(link)) {
+                  cache.clear();
+                  cache.set(link,'data:image/svg+xml;base64,'+Buffer.from(qr(link)).toString('base64'));
+                }
+                result.invites=[{link,qr:cache.get(link)}];
+              }
+              reply(200,result);
+            } catch(e) {
+              if(e instanceof SyntaxError) return fail(400,'请求格式错误。');
+              console.error(e);
+              fail(500,'保存失败，请检查 data 文件夹是否可写。');
+            }
+          });
+          server.requestTimeout=15000;
+          server.headersTimeout=10000;
+          return server;
+        }
+        if(require.main===module) {
+          if(process.argv.includes('--key')) {
+            if(fs.existsSync(keyFile)) process.stdout.write(fs.readFileSync(keyFile,'utf8'));
+            else console.log('没有可用的密钥。若主持人已登录，请用原浏览器继续。');
+          } else {
+            const port=Number(process.env.PORT||8787);
+            const origin=publicOrigin(process.env.PUBLIC_ORIGIN);
+            const inContainer=process.env.CONTAINER_PROXY==='1';
+            if(inContainer && !origin) throw Error('在容器模式下必须配置 PUBLIC_ORIGIN。');
+            const key=makeKey();
+            const server=createServer(undefined,key,storeKey,origin);
+            server.on('error',err=>{
+              console.error(err.code==='EADDRINUSE'?'端口已被占用，请检查是否已运行游戏。':err.message);
+              process.exitCode=1;
+            });
+            server.listen(port,inContainer?'0.0.0.0':'127.0.0.1',()=>{
+              storeKey(key);
+              const url=origin || 'http://127.0.0.1:'+server.address().port;
+              console.log('日推盲盒 · '+url);
+              console.log('在另一个终端执行 '+(inContainer?'docker compose exec game ':'')+'node server.js --key 查看一次性主持人密钥。');
+            });
+          }
+        }
+        module.exports={createServer,qr,publicOrigin};
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/game.js
+        'use strict';
+        // This module is used by the server and the stand-alone, pass-and-play edition.
+        // The network edition only sends the result of view() to a participant.
+        const Game = (() => {
+          const need = (ok, msg) => { if (!ok) throw new Error(msg); };
+          const text = x => typeof x === 'string' ? x.normalize('NFC').trim() : '';
+          const units = s => Array.from(s);
+          const length = s => units(s).length;
+          const space = c => /\s/u.test(c);
+          const clean = s => !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(s);
+          const width = c => /[！-～]/u.test(c) ? String.fromCodePoint(c.codePointAt(0)-0xfee0) : c;
+          const key = c => {
+            const k = width(c);
+            return /^[A-Z]$$/.test(k) ? k.toLowerCase() : k;
+          };
+          const match = s => units(s).filter(c=>!space(c)).map(key).join('');
+          const points = c => space(c) ? 0 : /[0-9a-zA-Z]/.test(width(c)) ? 2 :
+                                /[\p{P}\p{S}]/u.test(c) ? 4 : 1;
+          const authorLen = s => units(s).filter(c=>/[\p{L}\p{N}]/u.test(c)).length;
+          const blank = n => Array.from({length:n},()=>null);
+          function fresh(size=5) {
+            need([5,6].includes(size),'人数须为 5 或 6。');
+            return {phase:'lobby', players:blank(size), books:[], opened:[], log:[], turn:0, round:1, step:0};
+          }
+          function seat(g, idx) {
+            need(Number.isInteger(idx) && idx>=0 && idx<g.players.length, '请选择座位。');
+            return g.players[idx];
+          }
+          function card(g, i) {
+            need(Number.isInteger(i) && i>=0 && i<10,'请先选题号。');
+            const b = g.books[i];
+            need(!b.done,'这本书已揭晓。');
+            return b;
+          }
+          function join(g, i, name, token) {
+            const former = seat(g, i);
+            need(g.phase!=='done','本局已结束。');
+            need(!former?.token,'座位已有人，请重新选择。');
+            need(token && !g.players.some(p=>p?.token===token),'你已入座。');
+            const n = former?.name || text(name);
+            need(n && clean(n) && length(n)<=12, '昵称请填写 1 至 12 个字。');
+            need(!g.players.some((p,j)=>i!==j && p?.name===n),'昵称已有人用，请换一个。');
+            g.players[i] = {name:n, score:former?.score||0, token};
+          }
+          function host(g, action, body={}) {
+            switch(action) {
+              case 'size':
+                need(g.phase==='lobby','游戏中无法修改人数。');
+                need([5,6].includes(body.size),'人数须为 5 或 6。');
+                need(body.size===6 || !g.players[5], '请先移除 6 号选手。');
+                g.players = g.players.slice(0,body.size);
+                if(g.players.length<6 && body.size===6) g.players.push(null);
+                break;
+              case 'release': {
+                const p = seat(g,body.index);
+                need(g.phase!=='done' && p?.token, '无法释放此座位。');
+                if(g.phase==='lobby') g.players[body.index]=null;
+                else p.token=null;
+                break;
+              }
+              case 'start': {
+                need(g.phase==='lobby','游戏已经开始。');
+                need(g.players.every(p=>p?.token), '还有选手未入座。');
+                need(Array.isArray(body.books) && body.books.length===10, '请填写 10 本书。');
+                const titles = new Set();
+                const books = body.books.map((b,i)=>{
+                  const title=text(b?.title), author=text(b?.author);
+                  need(clean(title) && title && length(title)<=60, '第 '+(i+1)+' 题请填写 1 至 60 个字符的书名。');
+                  need(clean(author) && authorLen(author)>0 && length(author)<=40,'第 '+(i+1)+' 题请检查作者姓名。');
+                  need(!titles.has(match(title)), '第 '+(i+1)+' 题书名重复。');
+                  titles.add(match(title));
+                  return {title,author,done:false};
+                });
+                g.books=books;
+                g.phase='playing';
+                break;
+              }
+              case 'pause':
+                need(g.phase==='playing','当前无法暂停。');
+                g.phase='paused';
+                break;
+              case 'resume':
+                need(g.phase==='paused','当前无法继续。');
+                g.phase='playing';
+                break;
+              case 'skip':
+                need(g.phase==='playing','当前无法跳过。');
+                next(g,{type:'skip',gain:0});
+                break;
+              case 'reset': {
+                const nextGame=fresh(g.players.length);
+                if(body.keep) nextGame.players=g.players.map(p=>p?.token?{...p,score:0}:null);
+                Object.assign(g,nextGame);
+                break;
+              }
+              default: throw new Error('未知操作。');
+            }
+          }
+          function cells(book, opened) {
+            return units(book.title).map(c=>book.done || opened.has(key(c)) || space(c) ? c : null);
+          }
+          function next(g, event) {
+            const player=g.players[g.turn];
+            player.score+=event.gain;
+            g.step++;
+            g.log.unshift({...event, seat:g.turn, round:g.round, id:g.step});
+            if(g.log.length>150) g.log.length=150;
+            if(g.books.every(b=>b.done)) g.phase='done';
+            else if(++g.turn===g.players.length) { g.turn=0; g.round++; }
+          }
+          function play(g, index, a) {
+            need(g.phase==='playing','本局尚未开始、已暂停或已结束。');
+            need(index===g.turn && !!g.players[index]?.token, '还没轮到你。');
+            let value=text(a.value);
+            if(a.type==='open') {
+              need(length(value)===1 && clean(value), '每次只能开一个字、数字、字母或标点。');
+              const k=key(value);
+              need(!g.opened.some(c=>key(c)===k),'这个字符已经试过，请换一个。');
+              const opened=new Set(g.opened.map(key));
+              let count=0;
+              const finished=[];
+              g.books.forEach((b,i)=>{
+                if(b.done) return;
+                const chars=units(b.title);
+                count+=chars.filter(c=>key(c)===k).length;
+                if(chars.every(c=>space(c) || key(c)===k || opened.has(key(c)))) {
+                  b.done=true;
+                  finished.push(i);
+                }
+              });
+              g.opened.push(value);
+              next(g,{type:'open',value,count,gain:count*points(value),finished});
+            } else if(a.type==='guess') {
+              const b=card(g,a.book);
+              need(value && length(value)<=120 && clean(value),'请输入完整书名。');
+              const hit=match(value)===match(b.title) ||
+                (value.startsWith('《') && value.endsWith('》') && match(value.slice(1,-1))===match(b.title));
+              const opened=new Set(g.opened.map(key));
+              const left=units(b.title).reduce((n,c)=>n+(opened.has(key(c)) ? 0 : points(c)),0);
+              if(hit) b.done=true;
+              next(g,{type:'guess',book:a.book,hit,gain:hit?2*left:0});
+            } else throw new Error('请开字或猜书名。');
+          }
+          function view(g, token, admin=false) {
+            const opened=new Set(g.opened.map(key));
+            const me=token ? g.players.findIndex(p=>p?.token===token) : -1;
+            const players=g.players.map(p=>p && {name:p.name,score:p.score,taken:!!p.token});
+            const books=g.books.map(b=>({
+              cells:cells(b,opened), done:b.done, hint:authorLen(b.author),
+              ...(b.done||admin ? {title:b.title, author:b.author} : {})
+            }));
+            return {me,players,books,phase:g.phase,turn:g.turn,round:g.round,step:g.step,
+              opened:[...g.opened],log:g.log.map(e=>({...e}))};
+          }
+          return {fresh,join,host,play,view,authorLen,points};
+        })();
+        if(typeof module!=='undefined' && module.exports) module.exports=Game;
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/sample.json
+        [
+          {"title":"十角馆事件","author":"绫辻行人"},
+          {"title":"嫌疑人X的献身","author":"东野圭吾"},
+          {"title":"白夜行","author":"东野圭吾"},
+          {"title":"占星术杀人魔法","author":"岛田庄司"},
+          {"title":"告白","author":"凑佳苗"},
+          {"title":"名侦探的献祭","author":"白井智之"},
+          {"title":"斜屋犯罪","author":"岛田庄司"},
+          {"title":"模仿犯","author":"宫部美雪"},
+          {"title":"恶意","author":"东野圭吾"},
+          {"title":"魍魉之匣","author":"京极夏彦"}
+        ]
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/public/index.html
+        <!doctype html>
+        <html lang="zh-CN">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+        <meta name="theme-color" content="#132b3c">
+        <title>日推盲盒</title>
+        <link rel="icon" href="/logo.svg" type="image/svg+xml">
+        <link rel="stylesheet" href="/style.css">
+        </head>
+        <body>
+        <header id="top"></header>
+        <div id="offline" role="status" hidden>连接中断，正在重连…</div>
+        <main id="app"></main>
+        <dialog id="dialog" aria-labelledby="dt"></dialog>
+        <div id="toast" role="status" hidden></div>
+        <script src="/app.js"></script>
+        </body></html>
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/public/style.css
+        :root{
+          --bg:#132b3c;--ink:#162f40;--dim:#586c78;--soft:#eef2f2;--line:#dbe2e2;
+          --paper:#fffef9;--gold:#ffd168;--warm:#fff0c9;--rust:#b0432b;--teal:#146959;
+          --serif:"Songti SC","Noto Serif CJK SC","Source Han Serif SC",STSong,SimSun,serif;
+          --mono:ui-monospace,"SFMono-Regular",Consolas,monospace;
+          --tile:clamp(27px,3.9vh,36px);--gap:5px;
+          color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif;font-size:16px;
+          line-height:1.5; -webkit-font-smoothing:antialiased; color-scheme:light;
+        }
+        *{box-sizing:border-box}
+        body{margin:0;min-height:100vh;min-height:100dvh;background:var(--bg);background-image:radial-gradient(ellipse at 50% 20%,#214155 0,transparent 85%);background-attachment:fixed}
+        h1,h2,h3,p{margin:0}
+        h1,h2{font-family:var(--serif);font-size:1.5rem;letter-spacing:.025em;line-height:1.4;font-weight:800}
+        h3{font-size:1.06rem}
+        b,strong{font-weight:650}
+        button,input,textarea,select,.button{color:inherit;font:inherit;outline-offset:3px;min-width:0;touch-action:manipulation}
+        button,.button{appearance:none;-webkit-appearance:none;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:.48em;background:none;padding:0;border:none;text-decoration:none;font-weight:600;white-space:nowrap;-webkit-tap-highlight-color:transparent;transition:background-color .13s,opacity .13s,transform .13s}
+        button:disabled{cursor:default}
+        button:focus-visible,.button:focus-visible{outline:3px solid #588fc0}
+        button:not(:disabled):active,.button:active{transform:translateY(1px)}
+        input,textarea,select{border:1px solid #bccacc;border-radius:8px;background:white;padding:.66rem .8rem;width:100%;font-size:1rem;line-height:1.5;}
+        textarea{resize:vertical}
+        input:focus,select:focus,textarea:focus{outline:none;border-color:#285677;box-shadow:0 0 0 3px #32668c1c}
+        input::placeholder,textarea::placeholder{color:#71818a}
+        input[readonly]{border:none;background:var(--soft)}
+        [hidden]{display:none!important}
+        .ico{width:1.2em;height:1.2em;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round;fill:none;flex-shrink:0}
+        #top{color:#fffef8}
+        .bar,main{width:min(100% - 48px,920px);margin:0 auto}
+        .bar,.line,.brand,.actions,nav,.turn>div:first-child,.linkline,.hint,.author,.controls,.clue,.crown{display:flex;align-items:center}
+        .line,.bar,.clue{justify-content:space-between;gap:12px}
+        .bar{height:83px;gap:18px}
+        .brand{gap:10px;white-space:nowrap;flex:none}
+        .brand img{display:block;width:44px;height:44px}
+        h1{font-size:1.5rem;letter-spacing:.09em}
+        .role{font-size:.9rem;border-left:1px solid #ffffff3d;padding-left:17px;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;color:#e0e9ed}
+        nav{margin-left:auto;gap:22px}
+        .navbtn{color:#f3f5f4;font-size:.95rem;min-height:40px;font-weight:500}
+        .dots{font-size:1.32rem;min-width:30px}
+        .dots svg{stroke-width:3.6}
+        .paper,dialog{border-radius:17px;background:var(--paper);border:1px solid #fff9;box-shadow:0 12px 36px #03162129,0 2px 5px #041b2714}
+        .primary,.secondary,.button{min-height:50px;text-align:center;font-size:1.05rem;border-radius:11px;padding:10px 18px;font-weight:700;letter-spacing:.025em}
+        .primary{background:var(--gold);color:#132b3c}
+        .secondary{background:#fffef9;color:var(--ink);border:1px solid #c6d2d5}
+        .primary:disabled,.secondary:disabled{opacity:.59}
+        .wide,.button{width:100%}
+        .textbutton,.iconbutton{min-height:36px;font-size:.92rem;color:#295673}
+        .iconbutton{width:36px;border-radius:50%}
+        .centered{display:flex;margin:14px auto -8px}
+        .muted,small{color:var(--dim);font-weight:400;font-size:.875rem}
+        .center{text-align:center}
+        .single{max-width:448px;padding-top:clamp(16px,11vh,150px);padding-bottom:40px}
+        .compact{padding:30px}
+        .compact h2{font-size:1.5rem}
+        .compact>.muted{margin-top:6px}
+        .stack{display:grid;gap:14px;min-width:0}
+        .compact>.stack{margin-top:24px}
+        .seats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:5px}
+        .seat{display:flex;flex-direction:column;background:#f1f4f3;border-radius:10px;border:1px solid transparent;gap:3px;min-height:88px;padding:8px;color:#324f62}
+        .seat b,.seatno,.number,.people b,.fieldrow>b,.pick b{font:600 1rem var(--mono);letter-spacing:-.04em;font-variant-numeric:tabular-nums}
+        .seat b{font-size:1.36rem}
+        .seat span{font-size:.9rem;display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;font-weight:500}
+        .seat:disabled:not(.chosen){color:#647780;border-color:var(--line);background:none}
+        .seat.chosen{color:var(--ink);background:var(--gold);border-color:#e9b53c}
+        .waittext{font-weight:600;text-align:center}
+        .invites{display:grid;gap:10px;justify-items:center}
+        .compact>.invites{margin:12px 0 22px}
+        .qr{width:min(68%,224px);display:block}
+        .linkline{width:100%;gap:6px}
+        .linkline input{font:normal .88rem var(--mono);padding:12px 8px}
+        .linkline button{flex:none}
+        .invites select{font-size:.9rem}
+        .setup{display:grid;grid-template-columns:minmax(0,1fr) 265px;gap:18px;padding-bottom:28px;align-items:start}
+        .booklist,.roster{padding:20px 24px 24px}
+        .actions{gap:20px}
+        .fields{display:grid;gap:8px;margin-top:14px}
+        .fieldrow,.fieldhead{display:grid;grid-template-columns:25px minmax(0,1.65fr) minmax(0,1fr) 43px;align-items:center;gap:12px}
+        .fieldhead{font-size:.86rem;color:var(--dim)}
+        .fieldhead span:last-child,.fieldrow small{text-align:center}
+        .fieldrow>b{font-weight:500;color:#627886}
+        .fieldrow input{padding:.48rem .62rem;border-color:#d1dadb;background:#fff;line-height:1.45;min-height:41px}
+        .fieldrow input:focus{border-color:#336185}
+        aside{position:sticky;top:16px;display:grid;gap:16px}
+        .roster{padding:19px 18px}
+        .seg{display:flex;background:#eaf0f0;border-radius:9px;padding:3px;gap:2px}
+        .seg button{font-size:.9rem;font-weight:500;min-height:32px;min-width:54px;border-radius:7px}
+        .seg .on{background:var(--ink);color:white}
+        .people{margin-top:12px}
+        .people>div{display:flex;gap:12px;align-items:center;min-height:47px}
+        .people b{color:#607786;font-weight:500}
+        .people span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .people .iconbutton{margin-left:auto;flex:none;color:var(--dim)}
+        .roomcode{font-size:.92rem;border-top:1px solid var(--line);padding-top:12px;margin-top:10px}
+        .game{max-width:814px;padding-bottom:max(22px,env(safe-area-inset-bottom))}
+        body:has(.game) .bar{max-width:814px}
+        .board{overflow:hidden}
+        .turn{padding:18px 28px;background:#fffbf0;border-bottom:1px solid #e2e1d8;position:relative}
+        .turn>div:first-child{min-width:0;gap:14px}
+        .turn h2{font-size:1.35rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .turn small{color:#884025;background:#fbe8d1;display:inline-flex;padding:5px 10px;border-radius:6px;font-weight:600;flex:none;font-size:.88rem}
+        .progress{display:grid;gap:5px;text-align:right;font-size:.875rem;color:var(--dim);flex-shrink:0}
+        .progress b{color:var(--ink)}
+        .progress>div{display:flex;gap:3px}
+        .progress i{background:#d9dfde;height:4px;width:8px;border-radius:1px}
+        .progress .found{background:#287b6b}
+        .rows{padding:0 24px}
+        .book{width:100%;display:grid;grid-template-columns:34px 1fr auto;align-items:center;text-align:left;gap:14px;padding:clamp(6px,.92vh,11px) 5px;white-space:normal;border-bottom:1px solid #e3e7e5;font-weight:400;min-height:calc(var(--tile) + clamp(12px,1.84vh,22px) + 1px)}
+        .book:last-child{border-bottom:none}
+        .number{color:#5d7381;font-weight:500;font-size:1rem}
+        .tiles{display:flex;gap:var(--gap);flex-wrap:wrap;align-items:center;min-width:0}
+        .tile{font-style:normal;font-size:calc(var(--tile) * .64);height:var(--tile);width:var(--tile);border-radius:4px;display:inline-grid;place-items:center;line-height:1;font-weight:700;position:relative}
+        .mask{background:#203f54;box-shadow:inset 0 -2px 0 #122d40}
+        .mask:after{content:"";display:block;width:15%;height:15%;transform:rotate(45deg);border:1px solid #9baeb47a}
+        .visible{background:#ffe39a;color:#263442;box-shadow:inset 0 -2px 0 #e7c678}
+        .space{width:calc(var(--tile) * .3)}
+        .hint,.author{gap:5px;align-self:center;color:var(--dim);font-size:.9rem;white-space:nowrap;flex:none}
+        .hint b{color:#1c3c50;font:600 1rem var(--mono)}
+        .author{white-space:normal;color:var(--teal);max-width:180px;justify-self:end;text-align:right;overflow-wrap:anywhere}
+        .solved{font-family:var(--serif);font-weight:700;color:var(--teal);font-size:1.14rem;overflow-wrap:anywhere}
+        .last{background:#f0f4f2;display:flex;width:100%;min-height:49px;gap:9px;font-size:.92rem;font-weight:400;color:#425e6d;padding:9px 28px;border-top:1px solid #e3e9e5}
+        .last b,.logs b{color:var(--teal);margin-left:.8em;font-weight:700}
+        .record{margin-left:auto;font-weight:600}
+        .controls{gap:14px;margin-top:16px;position:sticky;bottom:0;z-index:1}
+        .controls button{flex:1;min-height:54px;font-size:1.1rem}
+        .controls .secondary{border-color:transparent}
+        dialog{border:0;padding:24px 26px 26px;width:min(440px,100% - 32px);color:var(--ink);max-height:85vh;max-height:85dvh;overflow:auto;overscroll-behavior:contain}
+        dialog::backdrop{background:#081924a8}
+        .modal-header{margin-bottom:18px}
+        .modal-header .iconbutton{margin-right:-6px}
+        .modal-header h2{font-size:1.32rem}
+        dialog>p{margin-bottom:18px}
+        #toast,#offline{position:fixed;z-index:5;top:14px;left:50%;transform:translateX(-50%);color:white;background:#933c29;font-size:.9rem;padding:12px 16px;border-radius:10px;box-shadow:0 4px 18px #1113;width:max-content;max-width:calc(100% - 24px)}
+        #toast{background:#0d202e;border:1px solid #617d8a}
+        #notice{margin-top:12px;color:var(--rust);font-size:.92rem}
+        .rules{line-height:1.75}
+        .rules h3{margin:16px 0 4px}
+        .rules .muted{margin-top:14px}
+        .weights{display:flex;justify-content:space-around;background:var(--warm);border-radius:8px;padding:9px 0;font-size:.9rem;margin-top:10px}
+        .weights b{margin-left:.2rem;font-size:1rem}
+        .ranking>div,.manage>div,.logs>div,.answers>div,.pick button{padding:12px 0;border-top:1px solid var(--line)}
+        .ranking strong{flex:1;overflow-wrap:anywhere}
+        .ranking b,.crown{white-space:nowrap}
+        .crown{gap:4px;font-size:.82rem;color:#954924}
+        .seatno{color:var(--dim)}
+        .manage{margin-bottom:16px}
+        .manage>div{padding:4px 0}
+        .manage span{overflow-wrap:anywhere}
+        .used{display:flex;gap:6px;flex-wrap:wrap;color:var(--dim);margin-bottom:14px}
+        .used span{background:var(--soft);padding:3px 8px;border-radius:4px;color:var(--ink)}
+        .logs>div,.answers>div,.pick button{display:flex;align-items:center;gap:14px;font-size:.94rem}
+        .answers>div>*{overflow-wrap:anywhere}
+        .answers>div span{color:var(--dim)}
+        .answers>div span:last-child{margin-left:auto;text-align:right;max-width:37%}
+        .logs small{flex:none}
+        .pick button{--tile:25px;--gap:4px;justify-content:start;width:100%}
+        .clue{--tile:27px;--gap:4px}
+        @media(hover:hover){
+          .book:not(:disabled):hover,.pick button:hover{background:#f6f3e9}
+          .navbtn:hover{color:var(--gold)}
+          .iconbutton:hover,.seat:not(.chosen):not(:disabled):hover{background:#e6eeef}
+          .textbutton:hover{color:var(--rust)}
+          .primary:not(:disabled):hover{background:#ffda86}
+          .secondary:not(:disabled):hover{background:#f1f5f4}
+        }
+        @media(max-height:800px) and (min-width:681px){
+          .bar{height:66px}.turn{padding-block:13px}.controls{margin-top:12px}.last{min-height:43px}
+          .book{padding-block:5px;min-height:calc(var(--tile) + 11px)}
+          .fields{gap:6px}.fieldrow input{min-height:38px;padding-block:6px}
+          .booklist{padding-block:16px}
+        }
+        @media(max-width:800px){
+          .setup{grid-template-columns:minmax(0,1fr) 222px;gap:12px}
+          .booklist,.roster{padding:16px}
+          .fieldrow,.fieldhead{gap:7px;grid-template-columns:20px minmax(0,1.55fr) minmax(0,1fr) 34px}
+        }
+        @media(max-width:680px){
+          :root{--tile:clamp(21px,6.4vw,28px);--gap:3px}
+          .bar,main{width:calc(100% - 24px)}
+          .bar{height:64px;gap:10px}
+          .brand{gap:6px}.brand img{width:33px;height:33px}
+          h1{font-size:1.14rem;letter-spacing:.03em}
+          .role{font-size:.8rem;padding-left:10px}
+          nav{gap:13px}.navbtn{font-size:.875rem;gap:.25em}
+          .dots{min-width:20px;font-size:1.15rem}
+          .paper{border-radius:14px}
+          .single{padding-top:7vh}
+          .compact{padding:22px 20px}
+          .compact h2,.booklist h2{font-size:1.28rem}
+          .setup{grid-template-columns:1fr;padding-bottom:20px;gap:12px}
+          .fields{gap:8px}
+          .fieldrow>b{font-size:.92rem}.fieldrow input{padding:7px 6px}
+          .fieldrow small{font-size:.82rem}
+          .actions{gap:15px}
+          aside{position:static;gap:12px}
+          .people{display:grid;grid-template-columns:1fr 1fr;column-gap:12px}
+          .people>div{gap:6px;min-width:0}
+          .people .iconbutton{width:28px}
+          .turn{padding:14px}
+          .turn>div:first-child{gap:9px}
+          .turn h2{font-size:1.08rem;letter-spacing:0}
+          .turn small{padding:4px 6px;font-size:.8rem}
+          .progress{font-size:.8rem;gap:4px}
+          .progress>div{gap:2px}.progress i{width:6px;height:3px}
+          .rows{padding:0 14px}
+          .book{grid-template-columns:20px minmax(0,1fr) auto;gap:8px;padding:9px 0;min-height:clamp(44px,5.9dvh,57px)}
+          .number{font-size:.88rem}
+          .hint,.author{font-size:.81rem;gap:3px}
+          .hint b{font-size:.92rem}
+          .author{max-width:94px}
+          .solved{font-size:1.02rem}
+          .tile{border-radius:3px}
+          .last{padding:10px 14px;font-size:.845rem;gap:7px;min-height:45px}
+          .controls{margin-top:0;padding:12px 0 max(12px,env(safe-area-inset-bottom));gap:10px;background:linear-gradient(transparent,#132b3c 24%)}
+          .controls button{min-height:49px;padding-inline:8px;font-size:1rem}
+          .game{padding-bottom:0}
+          dialog{padding:20px}
+          .logs>div{gap:8px;font-size:.88rem}
+        }
+        @media(max-width:440px){
+          .bar:has(nav button:nth-child(3)) .navbtn:not(.dots) .ico{display:none}
+          .bar:has(nav button:nth-child(3)) nav{gap:12px}
+        }
+        @media(max-width:374px){
+          .navbtn:not(.dots) .ico{display:none}
+          .bar{gap:7px}.role{padding-left:7px}
+          .brand img{width:28px;height:28px}.brand{gap:3px}
+          h1{font-size:1rem}
+          .booklist{padding:12px}
+          .rows{padding:0 10px}.book{gap:5px}.hint{gap:2px;font-size:.765rem}
+          .turn{padding:12px 10px}
+          .turn h2{font-size:1rem}
+          .last{font-size:.8rem;padding-inline:10px}
+        }
+        @media(max-width:680px){
+          .people{margin-top:8px}
+          .people>div{min-height:40px}
+          .roster{padding:14px 16px}
+          .setup aside{gap:10px}
+        }
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/public/app.js
+        'use strict';
+        (() => {
+        const $$=s=>document.querySelector(s);
+        const $$$$=s=>Array.from(document.querySelectorAll(s));
+        const app=$$('#app'), top=$$('#top'), dialog=$$('#dialog');
+        const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+        const pad=n=>String(n).padStart(2,'0');
+        const icons={
+          book:'M12 6c-3-2-6-2-10-2v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15',
+          search:'M20 20l-5-5 M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0',
+          help:'M22 12A10 10 0 1 1 2 12a10 10 0 0 1 20 0 M9 9a3 3 0 1 1 5 2c-1 1-2 1-2 3 M12 17v.2',
+          score:'M8 21h8 M12 17v4 M6 3h12v7a6 6 0 0 1-12 0z M6 5H2c0 5 1 7 5 7 M18 5h4c0 5-1 7-5 7',
+          close:'M6 6l12 12M18 6 6 18', list:'M4 6h16M4 12h16M4 18h16',
+          history:'M3 4v6h6 M3 10a9 9 0 1 1 1 7 M12 7v5l3 2',
+          key:'M14 12a5.5 5.5 0 1 0-2-2L3 19v3h4v-3h3v-3z M17 6h.1',
+          edit:'M15 5l4 4 M4 20l1-5L17 3a3 3 0 0 1 4 4L9 19z',
+          check:'M4 12l5 5L20 6', copy:'M9 9h11v12H9z M5 15H3V3h11v2',
+          user:'M12 12a4.5 4.5 0 1 1 0-9 4.5 4.5 0 1 1 0 9 M4 21a8 7 0 0 1 16 0',
+          letter:'M3 8V4h18v4 M12 4v16 M8 20h8',
+          more:'M5 12h.1 M12 12h.1 M19 12h.1',
+          pause:'M8 5v14M16 5v14', play:'M6 3v18l14-9z',
+          qr:'M3 3h6v6H3z M15 3h6v6h-6z M3 15h6v6H3z M15 15h2v2h-2z M21 15v3 M15 21h6'
+        };
+        const icon=k=>'<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="'+icons[k]+'"/></svg>';
+        const btn=(act,label,cls='',ico='',extra='')=>'<button type="button" class="'+cls+'" data-act="'+act+'" '+extra+'>'+(ico?icon(ico):'')+label+'</button>';
+        const demo=window.localGame;
+        const storage={
+          get(k){try{return localStorage.getItem('miyep_'+k)||''}catch{return ''}},
+          set(k,v){try{if(v) localStorage.setItem('miyep_'+k,v); else localStorage.removeItem('miyep_'+k)}catch{}}
+        };
+        let code=location.hash.slice(1).toUpperCase().match(/^[A-Z2-9]{10}$$/)?.[0]||storage.get('code');
+        let token=storage.get('token'), isHost=storage.get('role')==='host';
+        let s=null, serial=0, sending=false, polling=false, selected=null, nickname=storage.get('name'), timer, modal='';
+        let draft=Array.from({length:10},()=>({title:'',author:''}));
+        function loadDraft(){
+          try{
+            const data=JSON.parse(storage.get('draft'));
+            if(Array.isArray(data)&&data.length===10) draft=data;
+          }catch{}
+        }
+        function saveDraft(){ if(!demo) storage.set('draft',JSON.stringify(draft)); }
+        function clearAuth(keepDraft=false){
+          token='';isHost=false;
+          for(const k of ['token','role']) storage.set(k,'');
+          if(!keepDraft) storage.set('draft','');
+        }
+        function say(t){
+          clearTimeout(timer);
+          $$('#toast').hidden=true;
+          const el=dialog.open?$$('#notice'):$$('#toast');
+          if(!el)return;
+          el.hidden=false; el.textContent=t;
+          timer=setTimeout(()=>{el.hidden=true},3400);
+        }
+        function close(){
+          if(dialog.open)dialog.close();
+          modal='';dialog.innerHTML='';
+        }
+        function show(kind,title,body,focus){
+          modal=kind;
+          dialog.innerHTML='<div class="line modal-header"><h2 id="dt">'+title+'</h2>'+btn('close','','iconbutton','close','aria-label="关闭"')+'</div>'+body+'<div id="notice" role="alert" hidden></div>';
+          if(!dialog.open) dialog.showModal();
+          dialog.scrollTop=0;
+          if(focus) $$(focus)?.focus();
+        }
+        function header(){
+          const playing=s && s.phase!=='lobby' && (s.admin || s.me>=0);
+          const label=demo?'单机试玩':s?.admin?'主持人':s && s.me>=0?(s.me+1)+' 号 · '+esc(s.players[s.me].name):'';
+          top.innerHTML='<div class="bar"><div class="brand"><img src="/logo.svg" alt=""><h1>日推盲盒</h1></div>'+
+            (label?'<span class="role">'+label+'</span>':'')+'<nav>'+
+            (demo?btn('demoHost',s.admin?'答题':'出题','navbtn',s.admin?'book':'edit'):'')+
+            (playing?btn('scores','积分','navbtn','score'):'')+
+            btn('rules','规则','navbtn','help')+
+            (s?.admin&&!demo?btn('hostmenu','','navbtn dots','more','aria-label="主持人菜单"'):'')+'</nav></div>';
+        }
+        function auth(){
+          app.className='single';
+          app.innerHTML='<section class="paper compact"><h2>加入游戏</h2><form id="auth" class="stack"><input aria-label="房间号或主持人密钥" id="key" type="password" autocomplete="off" placeholder="房间号或主持人密钥" required maxlength="32"><button class="primary">进入房间</button></form></section>';
+        }
+        function inviteBox(){
+          const v=s.invites[0];
+          return '<div class="invites"><img class="qr" alt="选手入场二维码" src="'+v.qr+'"><div class="linkline"><input id="url" aria-label="房间链接" value="'+esc(v.link)+'" readonly>'+btn('copy','','iconbutton','copy','aria-label="复制链接"')+'</div></div>';
+        }
+        function lobby(){
+          const joined=s.me>=0;
+          if(!joined && s.players[selected]?.taken) selected=null;
+          const taken=s.players.filter(p=>p?.taken).length;
+          app.className='single';
+          const seats=s.players.map((p,i)=>{
+            const mine=i===s.me;
+            return btn('seat','<b>'+pad(i+1)+'</b><span>'+(p?esc(p.name):'空位')+'</span>',
+              'seat '+(mine||selected===i?'chosen':''),'','data-i="'+i+'" '+(joined||p?.taken?'disabled':'')+' aria-pressed="'+(mine||selected===i)+'"');
+          }).join('');
+          const needsName=!joined&&!s.players[selected];
+          app.innerHTML='<section class="paper compact"><div class="line"><h2>'+(joined?'等待开局':'选择座位')+'</h2><span class="muted">房间 '+s.code+'</span></div>'+
+            '<form class="stack" id="join"><div class="seats">'+seats+'</div>'+
+            (joined?'<div class="waittext">'+taken+' / '+s.players.length+' 已入座</div>':
+              (needsName?'<input id="nickname" aria-label="昵称" maxlength="12" autocomplete="off" value="'+esc(nickname)+'" placeholder="你的昵称" required>':'')+
+              '<button class="primary" '+(selected==null?'disabled':'')+'>'+(selected==null?'请选择座位':'加入 '+(selected+1)+' 号位')+'</button>')+
+            '</form>'+(!joined?btn('login','主持人登录','textbutton centered','key'):'')+'</section>';
+        }
+        const hint=a=>Array.from(a).filter(c=>/[\p{L}\p{N}]/u.test(c)).length;
+        function setup(onlySeats=false){
+          app.className='setup';
+          const count=s.players.filter(p=>p?.taken).length;
+          const seats='<div class="line"><h3>选手</h3><div class="seg">'+[5,6].map(n=>btn('size',n+' 人',n===s.players.length?'on':'','','data-i="'+n+'"')).join('')+'</div></div><div class="people">'+s.players.map((p,i)=>
+            '<div><b>'+pad(i+1)+'</b><span class="'+(!p?'muted':'')+'">'+(p?esc(p.name):'等待入座')+'</span>'+
+            (p && !demo?btn('release','','iconbutton','close','aria-label="移除 '+(i+1)+' 号" data-i="'+i+'"'):'')+'</div>').join('')+'</div>';
+          if(onlySeats) {
+            const roster=$$('.roster');
+            roster.querySelector('.people').remove();
+            roster.firstElementChild.remove();
+            roster.insertAdjacentHTML('afterbegin',seats);
+            $$('#start').disabled=count<s.players.length;
+            $$('#start').textContent=count<s.players.length?'等待入座 · '+count+' / '+s.players.length:'开始游戏';
+            return;
+          }
+          app.innerHTML='<section class="paper booklist"><div class="line"><h2>本局书单</h2><div class="actions">'+
+            btn('sample','示例','textbutton')+btn('paste','批量填写','textbutton')+'</div></div>'+
+            '<div class="fields"><div class="fieldhead"><span></span><span>书名</span><span>作者</span><span>提示</span></div>'+
+            draft.map((b,i)=>'<div class="fieldrow"><b>'+pad(i+1)+'</b><input aria-label="第 '+(i+1)+' 本书名" maxlength="60" data-field="title" data-i="'+i+'" value="'+esc(b.title)+'" autocomplete="off"><input aria-label="第 '+(i+1)+' 本作者" maxlength="40" data-field="author" data-i="'+i+'" value="'+esc(b.author)+'" autocomplete="off"><small id="hint'+i+'">'+(hint(b.author)||'–')+' 字</small></div>').join('')+'</div></section>'+
+            '<aside><section class="paper roster">'+seats+(demo?'':'<div class="line roomcode"><span>房间 '+s.code+'</span>'+btn('share','邀请','textbutton','qr')+'</div>')+'</section>'+
+            btn('start',count<s.players.length?'等待入座 · '+count+' / '+s.players.length:'开始游戏','primary wide','','id="start" '+(count<s.players.length?'disabled':''))+'</aside>';
+        }
+        function status(e){
+          if(!e)return '按编号轮流答题';
+          const who=(e.seat+1)+' 号';
+          return who+(e.type==='skip'?' 已跳过':e.type==='guess'?
+            (e.hit?' 猜对了第 ':' 猜错了第 ')+(e.book+1)+' 题':' 开「'+esc(e.value)+'」 · '+e.count+' 格')+
+            (e.type==='skip'?'':'<b>+'+e.gain+' 分</b>');
+        }
+        function tiles(b){
+          return b.cells.map(c=>c===null?'<i class="tile mask"></i>':/\s/.test(c)?'<i class="space"></i>':'<i class="tile visible">'+esc(c)+'</i>').join('');
+        }
+        function canPlay(){return s.phase==='playing' && !s.admin && s.me===s.turn;}
+        function board(){
+          app.className='game';
+          const done=s.phase==='done', paused=s.phase==='paused', my=canPlay(), p=s.players[s.turn];
+          const n=s.books.filter(b=>b.done).length;
+          const turn=done?'本局结束':paused?'游戏暂停':my&&!demo?'轮到你了':(s.turn+1)+' 号 · '+esc(p.name);
+          let buttons='';
+          if(s.admin){
+            buttons=done?btn('answers','答案','secondary','book')+btn('reset','再来一局','primary','play'):
+              btn('control','管理','secondary','user')+btn('answers','答案','secondary','book')+
+              btn(paused?'resume':'pause',paused?'继续':'暂停','primary',paused?'play':'pause');
+          }else if(done){
+            buttons=btn('scores','查看排名','primary','score');
+          }else{
+            buttons=btn('open','开字','primary','letter',my?'':'disabled')+btn('guess','猜书名','secondary','search',my?'':'disabled');
+          }
+          const mobileSeat=done||paused||(my&&!demo)?'':'轮到 ';
+          const rows=s.books.map((b,i)=>{
+            const val=b.done?'<span class="solved">'+esc(b.title)+'</span>':'<span class="tiles">'+tiles(b)+'</span>';
+            return '<button type="button" class="book '+(b.done?'done':'')+'" data-act="guess" data-i="'+i+'" '+(!my||b.done?'disabled':'')+' aria-label="第 '+(i+1)+' 题，'+(b.done?esc(b.title)+'，'+esc(b.author):esc(b.cells.map(c=>c||'空').join(''))+'，作者 '+b.hint+' 字')+'">'+
+              '<b class="number">'+pad(i+1)+'</b>'+val+
+              (b.done?'<span class="author">'+esc(b.author)+icon('check')+'</span>':'<span class="hint">作者 <b>'+b.hint+'</b> 字</span>')+'</button>';
+          }).join('');
+          app.innerHTML='<section class="paper board"><div class="line turn"><div><small>第 '+s.round+' 轮</small><h2>'+mobileSeat+turn+'</h2></div>'+
+            '<div class="progress"><span>已揭晓 <b>'+n+'</b> / 10</span><div>'+s.books.map(b=>'<i class="'+(b.done?'found':'')+'"></i>').join('')+'</div></div></div>'+
+            '<div class="rows">'+rows+'</div>'+
+            btn('history','<span>'+status(s.log[0])+'</span><span class="record">记录</span>','last','history')+'</section>'+
+            '<div class="controls">'+buttons+'</div>';
+        }
+        function paint(){
+          const focus=document.activeElement;
+          const saved=focus&&app.contains(focus)&&focus.tagName==='INPUT'?{id:focus.id,field:focus.dataset.field,i:focus.dataset.i,start:focus.selectionStart,end:focus.selectionEnd}:null;
+          header();
+          if(!s) auth();
+          else if(s.admin && s.phase==='lobby') setup();
+          else if(!s.admin && (s.me<0 || s.phase==='lobby')) lobby();
+          else board();
+          if(saved){
+            const f=saved.id?document.getElementById(saved.id):document.querySelector('[data-field="'+saved.field+'"][data-i="'+saved.i+'"]');
+            if(f && f.type==='text'){f.focus({preventScroll:true});f.setSelectionRange(saved.start,saved.end);}
+          }
+        }
+        function scores(){
+          const a=s.players.map((p,i)=>({...p,i})).sort((x,y)=>y.score-x.score||x.i-y.i);
+          show('scores',s.phase==='done'?'最终排名':'积分榜','<div class="ranking">'+a.map((p,j)=>
+            '<div class="line"><span class="seatno">'+pad(p.i+1)+'</span><strong>'+esc(p.name)+'</strong>'+
+            ((s.phase==='done' && p.score===a[0].score)?'<span class="crown">'+icon('score')+' 第一名</span>':'')+
+            '<b>'+p.score+' 分</b></div>').join('')+'</div>');
+        }
+        function historyLog(){
+          show('history','答题记录','<div class="used">'+(s.opened.length?s.opened.map(c=>'<span>'+esc(c)+'</span>').join(''):'尚未开字')+'</div>'+
+            '<div class="logs">'+s.log.map(e=>'<div><small>第 '+e.round+' 轮</small><span>'+status(e)+'</span></div>').join('')+'</div>');
+        }
+        function rules(){
+          show('rules','游戏规则','<div class="rules"><p>共 10 本书，按座位号轮流行动。每次选开字或猜书名，行动后换下一位。</p><h3>开字</h3><p>输入一个字符，所有书名中相同的暗格一起打开。每格按下表计分，没命中得 0 分。</p><div class="weights"><span>汉字等 <b>1</b></span><span>字母、数字 <b>2</b></span><span>标点 <b>4</b></span></div><h3>猜书名</h3><p>点选未揭晓的题目。猜对得剩余暗格总分的两倍，猜错得 0 分。全部揭晓后按总分排名。</p><p class="muted">作者只提示字数，不计空格和标点。书名忽略空格、英文字母大小写和全半角英文符号，请保留标点。</p></div>');
+        }
+        function confirmBox(title,desc,action,button){
+          show('confirm',title,'<p>'+desc+'</p>'+btn(action,button,'primary wide'));
+        }
+        function guessForm(i){
+          if(!canPlay())return;
+          if(i==null){
+            show('pick','选择题目','<div class="pick">'+s.books.map((b,j)=>b.done?'':btn('guess','<b>'+pad(j+1)+'</b><span class="tiles">'+tiles(b)+'</span>','','','data-i="'+j+'"')).join('')+'</div>');
+          }else if(!s.books[i].done){
+            const b=s.books[i];
+            show('guess','猜第 '+(i+1)+' 题','<form id="guess" data-i="'+i+'" class="stack"><div class="clue"><span class="tiles">'+tiles(b)+'</span><span class="hint">作者 '+b.hint+' 字</span></div><input required id="value" maxlength="120" autocomplete="off" aria-label="书名" placeholder="输入完整书名"><button class="primary">提交书名</button></form>','#value');
+          }
+        }
+        function control(){
+          const people=s.players.map((p,i)=>'<div class="line"><span>'+(i+1)+' 号 · '+esc(p.name)+'</span>'+
+            (p.taken?btn('release','换设备','textbutton','','data-i="'+i+'"'):'等待重连')+'</div>').join('');
+          show('control','管理本局','<div class="manage">'+(demo?'':people)+'</div><div class="stack">'+
+            (s.phase==='playing'?btn('skip','跳过 '+(s.turn+1)+' 号','secondary'):'')+btn('reset','重新出题','secondary')+'</div>');
+        }
+        function setBooks(books){
+          draft=books.map(b=>({...b}));saveDraft();close();paint();
+        }
+        function adapt(data){
+          const old=s;
+          s=data;
+          if(!demo){
+            if(data.token){token=data.token;storage.set('token',token);storage.set('role',data.admin?'host':'player');}
+            if(!data.admin && data.me<0 && token)clearAuth();
+            isHost=!!data.admin;
+            code=s.code;storage.set('code',code);
+            if(location.hash)history.replaceState(null,'',location.pathname);
+            if(isHost&&!old?.admin)loadDraft();
+          }
+          if(demo && s.admin && s.phase==='lobby' && !draft.some(b=>b.title||b.author)) draft=s.sample.map(b=>({...b}));
+          if(s.admin&&s.books.length===10) {
+            draft=s.books.map(b=>({title:b.title,author:b.author}));
+            saveDraft();
+          }
+          if(dialog.open && ['open','guess','pick'].includes(modal) && (!canPlay()||s.step!==old?.step))close();
+          if(old && old.phase!==s.phase && !['rules'].includes(modal)) close();
+          if(!s.admin && s.me<0 && (selected>=s.players.length || s.players[selected]?.taken))selected=null;
+          if(!demo && s.admin && old?.admin && old.phase==='lobby' && s.phase==='lobby' && old.code===s.code && $$('.roster')) setup(true);
+          else paint();
+          if((s.admin||s.me>=0) && s.phase==='done' && old?.phase!=='done') scores();
+          else if(modal==='scores')scores();
+          else if(modal==='history') historyLog();
+          if(old?.phase==='lobby' && s.phase==='playing')window.scrollTo(0,0);
+        }
+        async function call(action,data={},quiet=false){
+          if(!quiet && sending)return;
+          if(quiet && (sending||polling))return;
+          if(quiet)polling=true;else sending=true;
+          const seq=++serial;
+          const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),7000);
+          try{
+            const payload={action,code,token,admin:isHost,rev:s?.rev,instance:s?.instance,...data};
+            let res;
+            if(demo)res=demo(payload);
+            else{
+              const r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-Miye':'1'},body:JSON.stringify(payload),signal:abort.signal});
+              res=await r.json();res.http=r.status;
+            }
+            if(seq!==serial)return;
+            $$('#offline').hidden=true;
+            if(res.error){
+              if(res.http===401){
+                const lostHost=isHost;
+                clearAuth(lostHost);s=null;code='';storage.set('code','');close();paint();
+                if(lostHost)showLogin();
+              }
+              say(res.error);return;
+            }
+            if(res.same)return;
+            if(res.logout){
+              clearAuth();s=null;code='';storage.set('code','');close();paint();
+              say('已退出。请让开服人读取新密钥。');return;
+            }
+            if(!quiet)close();
+            if(action==='join')storage.set('name',nickname);
+            adapt(res);
+          }catch(e){
+            if(seq!==serial)return;
+            if(demo){say(e.message);return;}
+            $$('#offline').hidden=false;
+            if(!quiet)say('连接失败，请确认电脑仍在开服。');
+            console.warn(e);
+          }finally{
+            clearTimeout(timeout);
+            if(quiet)polling=false;else sending=false;
+          }
+        }
+        function showLogin(){
+          show('login','主持人登录','<form class="stack" id="login"><input type="password" id="secret" placeholder="一次性主持人密钥" aria-label="主持人密钥" autocomplete="off" maxlength="32" required><button class="primary">登录</button></form>','#secret');
+        }
+        function poll(){if(!demo&&(code||token)) call('state',{},true);}
+        let releaseIndex=0;
+        document.addEventListener('click',async ev=>{
+          const el=ev.target.closest('[data-act]');
+          if(!el||el.disabled)return;
+          const i=el.hasAttribute('data-i')?Number(el.dataset.i):null;
+          switch(el.dataset.act){
+            case 'close':close();break;
+            case 'rules':rules();break;
+            case 'scores':scores();break;
+            case 'history':historyLog();break;
+            case 'login':showLogin();break;
+            case 'seat':selected=i;paint();if(!s.players[i]&&!nickname)$$('#nickname')?.focus();break;
+            case 'copy':{
+              const input=$$('#url');
+              try{await navigator.clipboard.writeText(input.value);say('房间链接已复制');}
+              catch{input.select();input.setSelectionRange(0,input.value.length);say(document.execCommand('copy')?'房间链接已复制':'请长按复制链接');}
+              break;
+            }
+            case 'demoHost':call('switch');break;
+            case 'hostmenu':
+              show('hostmenu','主持人','<div class="stack">'+btn('share','邀请选手','secondary','qr')+
+                (s.phase!=='lobby'?btn('reset','重新出题','secondary','edit'):'')+
+                btn('logout','退出主持','textbutton')+'</div>');break;
+            case 'logout':confirmBox('退出主持？','下次登录需向开服人索取新密钥。','reallylogout','确认退出');break;
+            case 'reallylogout':call('logout');break;
+            case 'size':call('size',{size:i});break;
+            case 'share':show('share','房间 '+s.code,inviteBox());break;
+            case 'release':releaseIndex=i;confirmBox(s.phase==='lobby'?'移除 '+(i+1)+' 号？':'更换 '+(i+1)+' 号设备？',s.phase==='lobby'?'该座位将重新开放。':'保留昵称和积分。请让这位选手立即在新设备上重新入座。','reallyrelease','确认');break;
+            case 'reallyrelease':call('release',{index:releaseIndex});break;
+            case 'sample':
+              if(draft.some(b=>b.title||b.author))confirmBox('替换现有书单？','将填入 10 本示例书。','usesample','替换');
+              else setBooks(s.sample);
+              break;
+            case 'usesample':setBooks(s.sample);break;
+            case 'paste':show('paste','批量填写','<form class="stack" id="paste"><p>粘贴 10 行，每行书名和作者用 / 或制表符分开。</p><textarea id="lines" rows="10" required placeholder="十角馆事件 / 绫辻行人&#10;恶意 / 东野圭吾"></textarea><button class="primary">替换书单</button></form>','#lines');break;
+            case 'start':{
+              const missing=$$$$('[data-field]').find(f=>!f.value.trim());
+              if(missing){missing.focus();say('请填完 10 本书的书名和作者。');break;}
+              call('start',{books:draft});break;
+            }
+            case 'open':if(canPlay())show('open','开字','<form id="open" class="stack"><input id="value" required maxlength="12" autocomplete="off" aria-label="开字" placeholder="输入一个字、数字、字母或标点"><button class="primary">确认开字</button></form>','#value');break;
+            case 'guess':guessForm(i);break;
+            case 'answers':show('answers','本局答案','<div class="answers">'+s.books.map((b,j)=>'<div><span>'+pad(j+1)+'</span><strong>'+esc(b.title)+'</strong><span>'+esc(b.author)+'</span></div>').join('')+'</div>');break;
+            case 'control':control();break;
+            case 'pause':case 'resume':call(el.dataset.act);break;
+            case 'skip':confirmBox('跳过 '+(s.turn+1)+' 号？','本次不得分，轮到下一位。','reallyskip','确认跳过');break;
+            case 'reallyskip':call('skip');break;
+            case 'reset':show('reset','回到出题页？','<p>本局积分和答题记录会清空。</p><div class="stack">'+btn('keep','保留选手','primary')+(demo?'':btn('clear','更换房间号并清空座位','secondary'))+'</div>');break;
+            case 'keep':case 'clear':call('reset',{keep:el.dataset.act==='keep'});break;
+          }
+        });
+        document.addEventListener('submit',ev=>{
+          ev.preventDefault();
+          const f=ev.target;
+          switch(f.id){
+            case 'auth':{
+              const key=$$('#key').value.trim();
+              if(/^[A-Z2-9]{10}$$/i.test(key))call('state',{code:key.toUpperCase()});
+              else call('login',{key});break;
+            }
+            case 'login':call('login',{key:$$('#secret').value.trim()});break;
+            case 'join':if(selected!=null && s.me<0)call('join',{index:selected,name:nickname});break;
+            case 'open':case 'guess':
+              if(canPlay())call('play',{type:f.id,book:Number(f.dataset.i),value:$$('#value').value});
+              break;
+            case 'paste':{
+              const books=$$('#lines').value.trim().split(/\r?\n/).filter(l=>l.trim()).map(l=>{
+                const idx=Math.max(l.lastIndexOf('\t'),l.lastIndexOf('/'),l.lastIndexOf('／'));
+                return {title:idx<0?'':l.slice(0,idx).trim(),author:l.slice(idx+1).trim()};
+              });
+              if(books.length!==10||books.some(b=>!b.title||!b.author||Array.from(b.title).length>60||Array.from(b.author).length>40)){
+                say('需要 10 行完整的书名和作者，书名最多 60 字，作者最多 40 字。');return;
+              }
+              setBooks(books);break;
+            }
+          }
+        });
+        document.addEventListener('input',ev=>{
+          const f=ev.target;
+          if(f.id==='nickname') nickname=f.value;
+          if(f.dataset.field){
+            const i=+f.dataset.i; draft[i][f.dataset.field]=f.value;
+            $$('#hint'+i).textContent=(hint(draft[i].author)||'–')+' 字';
+            saveDraft();
+          }
+        });
+        dialog.addEventListener('cancel',ev=>{ev.preventDefault();close();});
+        dialog.addEventListener('click',ev=>{
+          if(ev.target===dialog){
+            const r=dialog.getBoundingClientRect();
+            if(ev.clientX<r.left||ev.clientX>r.right||ev.clientY<r.top||ev.clientY>r.bottom)close();
+          }
+        });
+        if(demo)call('state');
+        else{
+          if(!code&&!token)paint();
+          else poll();
+          setInterval(poll,1200);
+          document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll();});
+          window.addEventListener('online',poll);
+        }
+        })();
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/public/logo.svg
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+        <path d="M11 40 9 8Q9 4 12 6L24 15Q32 12 40 15L52 6Q55 4 55 8L53 40Z" fill="#ffd168"/>
+        <path d="M16 26Q23 23 26 31Q18 34 16 26ZM48 26Q41 23 38 31Q46 34 48 26ZM29 33H35L32 36Z" fill="#132b3c"/>
+        <path d="M4 35Q20 35 30 42V60Q17 53 4 53ZM60 35Q44 35 34 42V60Q47 53 60 53Z" stroke="#132b3c" stroke-width="3" fill="#fff9e7" stroke-linejoin="round"/>
+        <path d="m46 38 0 11 3-3 3 2V37" fill="#df6646"/>
+        </svg>
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/package.json
+        {
+          "name": "mystery-books",
+          "version": "1.1.0",
+          "private": true,
+          "description": "日推盲盒 · 一位主持人与 5 或 6 位选手的猜书游戏",
+          "engines": { "node": ">=22" },
+          "scripts": {
+            "start": "node server.js",
+            "test": "node --test",
+            "key": "node server.js --key",
+            "practice": "node build-preview.js"
+          }
+        }
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/build-preview.js
+        'use strict';
+        const fs=require('node:fs');
+        const path=require('node:path');
+        process.chdir(__dirname);
+        const read=f=>fs.readFileSync(f,'utf8');
+        const logic=read('game.js')+'\n'+read('practice.js').replace('__SAMPLE__',read('sample.json'))+'\n'+read('public/app.js');
+        const svg='data:image/svg+xml;base64,'+fs.readFileSync('public/logo.svg').toString('base64');
+        const html=read('public/index.html').replace(/<link rel="stylesheet".+?>/,()=>'<style>'+read('public/style.css')+'</style>')
+          .replace('<script src="/app.js"></script>',()=>'<script>'+logic+'</script>').replaceAll('/logo.svg',svg)
+          .replace('<title>日推盲盒','<title>单机试玩 · 日推盲盒');
+        fs.mkdirSync('dist',{recursive:true});
+        fs.writeFileSync(path.join('dist','index.html'),html);
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/practice.js
+        // Private to the pass-and-play build. This module is never sent by the LAN server.
+        window.localGame = (() => {
+          const sample = __SAMPLE__;
+          const names=['小林','阿树','白川','小满','北野','小夏'];
+          const lobby = n=>{
+            const room=Game.fresh(n);
+            room.players.forEach((_,i)=>Game.join(room,i,names[i],'seat'+i));
+            return room;
+          };
+          let current=lobby(5), preparing=null;
+          Game.host(current,'start',{books:sample});
+          for(const value of ['人','的','夜','杀','意']) Game.play(current,current.turn,{type:'open',value});
+          Game.play(current,current.turn,{type:'guess',book:8,value:'恶意'});
+          return a=>{
+            if(a.action==='switch'){
+              preparing=preparing ? null : lobby(current.players.length);
+            }else if(a.action==='play'){
+              Game.play(current,current.turn,a);
+            }else if(a.action==='size'){
+              preparing=lobby(a.size);
+            }else if(a.action==='start'){
+              Game.host(preparing,'start',a);
+              current=preparing;preparing=null;
+            }
+            const admin=!!preparing;
+            return {...Game.view(preparing||current,admin?'':'seat'+current.turn,admin),admin,code:'单机',sample};
+          };
+        })();
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/tests/game.test.js
+        'use strict';
+        const test=require('node:test');
+        const assert=require('node:assert/strict');
+        const Game=require('../game');
+        const sample=require('../sample.json');
+        const books=[
+         {title:'杀意集结之夜',author:'甲·乙 丙'},
+         {title:'名侦探的献祭',author:'白井智之'},
+         {title:'D坂杀人事件',author:'江户川乱步'},
+         {title:'“钟城”失踪案！',author:'绫辻行人'},
+         {title:'D的42个谜!',author:'乙'},
+         {title:'谜谜谜',author:'丙'},
+         ...sample.slice(6)
+        ];
+        const setup=()=>{
+          const g=Game.fresh();
+          for(let i=0;i<5;i++)Game.join(g,i,'选手'+i,'token'+i);
+          Game.host(g,'start',{books});
+          return g;
+        };
+        const open=(g,value)=>Game.play(g,g.turn,{type:'open',value});
+        const guess=(g,book,value)=>Game.play(g,g.turn,{type:'guess',book,value});
+        test('按截图跨题开字，猜对按剩余字符双倍得分，猜错轮转',()=>{
+          const g=setup();
+          const v=Game.view(g,'token1');
+          assert.equal(v.books[0].hint,3);
+          assert.equal(v.books[3].cells.length,8);
+          assert.equal(v.books[0].cells.length,6);
+          assert.equal(v.books[0].title,undefined);
+          assert.equal(v.books[0].author,undefined);
+          assert.throws(()=>Game.play(g,1,{type:'open',value:'杀'}));
+          open(g,'杀');
+          assert.equal(g.players[0].score,2);
+          const h=Game.view(g,'token1');
+          assert.deepEqual(h.books[0].cells,['杀',null,null,null,null,null]);
+          assert.deepEqual(h.books[2].cells,[null,null,'杀',null,null,null]);
+          assert.throws(()=>open(g,'杀'));
+          assert.throws(()=>open(g,'杀意'));
+          assert.throws(()=>open(g,''));
+          guess(g,0,'《杀意集结之夜》');
+          assert.equal(g.players[1].score,10);
+          assert.equal(Game.view(g,'token1').books[0].author,'甲·乙 丙');
+          assert.throws(()=>guess(g,0,books[0].title));
+          guess(g,2,'另一本书');
+          assert.equal(g.players[2].score,0);
+          assert.equal(g.turn,3);
+          assert(!JSON.stringify(Game.view(g,'token0')).includes('另一本书'));
+          open(g,'夜');
+          assert.equal(g.players[3].score,0);
+          open(g,'d');
+          assert.equal(g.players[4].score,4);
+          assert.equal(g.round,2);
+          assert.equal(g.turn,0);
+        });
+        test('标点、字母、数字、重复字、整题自动揭晓',()=>{
+          const g=setup();
+          open(g,'!');
+          assert.equal(g.log[0].gain,8);
+          open(g,'４');
+          assert.equal(g.log[0].gain,2);
+          open(g,'D');
+          assert.equal(g.log[0].gain,4);
+          guess(g,4,'d的42个谜！');
+          assert.equal(g.log[0].gain,10);
+          open(g,'谜');
+          assert.equal(g.log[0].gain,3);
+          assert.equal(g.books[5].done,true);
+          guess(g,3,books[3].title);
+          assert.equal(g.log[0].gain,26);
+          assert.equal(Game.points('，'),4);
+        });
+        test('入座及书单校验',()=>{
+          const g=Game.fresh();
+          assert.throws(()=>Game.host(g,'start',{books}));
+          assert.throws(()=>Game.host(g,'size',{size:7}));
+          assert.throws(()=>Game.join(g,0,'','p'));
+          for(let i=0;i<5;i++)Game.join(g,i,'选手'+i,'token'+i);
+          assert.throws(()=>Game.join(g,0,'另一个人','x'));
+          assert.throws(()=>Game.host(g,'start',{books:books.slice(1)}));
+          assert.throws(()=>Game.host(g,'start',{books:books.map(()=>books[0])}));
+          assert.throws(()=>Game.host(g,'start',{books:books.map(b=>({...b,author:'  '}))}));
+          assert.equal(g.phase,'lobby');
+        });
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/tests/server.test.js
+        'use strict';
+        const test=require('node:test');
+        const assert=require('node:assert/strict');
+        const {createServer}=require('../server');
+        const fs=require('node:fs');
+        const os=require('node:os');
+        const path=require('node:path');
+        const sample=require('../sample.json');
+        const openServer=async(file,key,onKey,origin)=>{
+          const server=createServer(file,key,onKey,origin);
+          await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+          const url='http://127.0.0.1:'+server.address().port;
+          const request=async (body,status=200,extra={})=>{
+            const resp=await fetch(url+'/api',{method:'POST',headers:{'Content-Type':'application/json','X-Miye':'1','Origin':origin||url,...(origin?{'X-Forwarded-Proto':'https','X-Real-IP':'192.0.2.5'}:{}),...extra},body:JSON.stringify(body)});
+            const json=await resp.json();
+            assert.equal(resp.status,status,body.action+': '+(json.error||''));
+            return json;
+          };
+          const stop=()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});
+          return {request,stop,url};
+        };
+        const ver=s=>({rev:s.rev,instance:s.instance});
+        for(const n of [5,6])test(n+' 名选手与独立主持人完整对局',async t=>{
+          let nextKey='';
+          const {request:q,stop,url}=await openServer(null,'TEST-KEY1-2345',key=>{nextKey=key;});
+          t.after(stop);
+          await q({action:'invite'},404);
+          await q({action:'state'},401);
+          await q({action:'login',key:'invalid'},403);
+          const login=await q({action:'login',key:'testkey12345'});
+          const {code}=login;
+          assert.match(code,/^[A-Z2-9]{10}$$/);
+          assert.equal(login.invites[0].link,url+'/#'+code);
+          assert.match(login.invites[0].qr,/^data:image\/svg\+xml;base64,/);
+          const guest=await q({action:'state',code});
+          assert(!('sample' in guest));
+          assert(!('token' in guest));
+          assert(!('invites' in guest));
+          for(const name of ['server.js','sample.json','game.js','data/room.json','practice.js','invite','data/host-key.txt','.env','.git/config']){
+            assert.equal((await fetch(url+'/'+name)).status,404);
+          }
+          await q({action:'state',admin:true,code},401);
+          await q({action:'login',key:'TEST-KEY1-2345'},403);
+          assert.equal(login.me,-1);
+          const host={token:login.token,admin:true};
+          const admin=(a,s,data={})=>q({...host,action:a,...ver(s),...data});
+          const state=token=>q({action:'state',code,token});
+          const lobby=await admin('size',login,{size:n});
+          assert.equal(lobby.players.length,n);
+          const people=await Promise.all(Array.from({length:n},(_,i)=>q({action:'join',code,index:i,name:'选手'+i})));
+          const tokens=people.map(p=>p.token);
+          assert.equal(new Set(tokens).size,n);
+          await q({action:'join',code,index:2,name:'新选手'},400);
+          let s=await admin('start',await state(host.token),{books:sample});
+          assert.equal(s.books[0].author,sample[0].author);
+          for(let i=0;i<n;i++){
+            const v=await state(tokens[i]), str=JSON.stringify(v);
+            assert.equal(v.me,i);
+            assert(!str.includes('十角馆事件')&&!str.includes('绫辻行人')&&!str.includes(host.token));
+            assert(v.books.every(b=>!('title'in b)&&!('author'in b)));
+            assert(!str.includes('token'));
+          }
+          await q({action:'pause',token:tokens[0],...ver(s)},403);
+          const act=(i,action,status=200)=>q({action:'play',code,token:tokens[i],...ver(s),...action},status);
+          await act(1,{type:'open',value:'人'},400);
+          const first={type:'open',value:'人'};
+          s=await act(0,first);
+          assert.equal(s.log[0].gain,2);
+          assert.equal(s.turn,1);
+          await act(0,first,400);
+          await q({action:'play',token:tokens[1],...ver(lobby),type:'open',value:'的'},409);
+          s=await admin('pause',s);
+          await act(1,{type:'open',value:'的'},400);
+          s=await admin('resume',s);
+          s=await act(1,{type:'guess',book:0,value:'不是答案'});
+          assert.equal(s.turn,2);
+          s=await admin('skip',s);
+          assert.equal(s.turn,3);
+          s=await admin('release',s,{index:0});
+          const previous=await state(tokens[0]);
+          assert.equal(previous.me,-1);
+          await act(0,{type:'open',value:'十'},403);
+          s=await q({action:'join',code,index:0});
+          tokens[0]=s.token;
+          assert.equal(s.players[0].score,2);
+          assert.equal(s.players[0].name,'选手0');
+          for(let b=0;b<10;b++){
+            assert.equal(s.turn,(b+3)%n);
+            assert.equal(s.round,Math.floor((b+3)/n)+1);
+            s=await act(s.turn,{type:'guess',book:b,value:sample[b].title});
+            assert(s.books[b].done);
+          }
+          assert.equal(s.phase,'done');
+          assert.equal(s.step,13);
+          assert.equal(s.books.every(b=>b.done),true);
+          for(const id of tokens) assert.deepEqual((await state(id)).players,s.players);
+          s=await admin('reset',s,{keep:true});
+          assert.equal(s.phase,'lobby');assert.equal(s.code,code);
+          assert(s.players.every(p=>p.score===0));assert.equal(s.books.length,0);
+          s=await admin('reset',s,{keep:false});assert(s.players.every(p=>!p));
+          await q({action:'logout',...host});
+          assert(nextKey);
+          await q({action:'state',...host},401);
+          assert.equal((await q({action:'login',key:nextKey})).admin,true);
+        });
+        test('并发占座与相同版本提交只有一次生效',async t=>{
+          const {request:q,stop}=await openServer(null,'KEY');
+          t.after(stop);
+          const {token,code}=await q({action:'login',key:'KEY'});
+          const joins=await Promise.allSettled(['甲','乙'].map(name=>q({action:'join',index:0,name,code})));
+          assert.equal(joins.filter(r=>r.status==='fulfilled').length,1);
+          const first=joins.find(r=>r.status==='fulfilled').value.token;
+          for(let i=1;i<5;i++) await q({action:'join',index:i,name:'p'+i,code});
+          const s=await q({action:'start',token,books:sample,...ver(await q({action:'state',token}))});
+          const plays=await Promise.allSettled(['白','夜'].map(value=>q({action:'play',token:first,type:'open',value,...ver(s)})));
+          assert.equal(plays.filter(r=>r.status==='fulfilled').length,1);
+          const updated=await q({action:'state',token});
+          assert.equal(updated.step,1);assert.equal(updated.turn,1);
+        });
+        test('重启后保留座位、已开格子和积分，旧主持凭据失效',async t=>{
+          const dir=fs.mkdtempSync(path.join(os.tmpdir(),'miye-'));
+          const file=path.join(dir,'room.json');
+          t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+          const a=await openServer(file,'KEY');
+          t.after(()=>a.stop());
+          const {token,code}=await a.request({action:'login',key:'KEY'});
+          let p;
+          for(let i=0;i<5;i++){
+            const joined=await a.request({action:'join',code,index:i,name:'p'+i});
+            if(i===0)p=joined.token;
+          }
+          const s=await a.request({action:'start',token,books:sample,...ver(await a.request({action:'state',token}))});
+          const played=await a.request({action:'play',token:p,type:'open',value:'白',...ver(s)});
+          await a.stop();
+          const b=await openServer(file,'NEXT');
+          t.after(b.stop);
+          const after=await b.request({action:'state',token:p,...ver(played)});
+          assert.equal(after.players[0].score,2);assert.equal(after.turn,1);
+          assert.deepEqual(after.books,played.books);
+          await b.request({action:'state',token,admin:true},401);
+          const back=await b.request({action:'login',key:'NEXT'});
+          assert.equal(back.books[0].title,'十角馆事件');
+        });
+        test('公网模式只接受配置的 HTTPS 来源，邀请二维码和链接使用公网域名',async t=>{
+          const changes=[];
+          const origin='https://books.example.org';
+          const {request:q,stop}=await openServer(null,'HOST-TEST-ABCD',v=>changes.push(v),origin);
+          t.after(stop);
+          const body={action:'login',key:'HOST-TEST-ABCD'};
+          await q(body,403,{Origin:'http://books.example.org'});
+          await q(body,403,{Origin:'https://other.example.org'});
+          await q(body,403,{'X-Forwarded-Proto':'http'});
+          const host=await q(body);
+          assert.deepEqual(changes,[null]);
+          assert.equal(host.invites[0].link,origin+'/#'+host.code);
+          assert(!host.invites[0].link.includes(body.key));
+          const player=await q({action:'join',code:host.code,index:0,name:'读者'});
+          assert(!player.admin&&!player.invites);
+          assert.equal(player.me,0);
+          for(let i=0;i<15;i++) await q({action:'state',code:'BAD'},401);
+          await q({action:'state',code:'BAD'},429);
+          await q({action:'state',code:'BAD'},401,{'X-Real-IP':'192.0.2.6'});
+          const reset=await q({action:'reset',token:host.token,keep:false,...ver(player)});
+          assert.notEqual(host.code,reset.code);
+          await q({action:'state',code:host.code},401,{'X-Real-IP':'192.0.2.7'});
+          await q({action:'logout',token:host.token});
+          assert.match(changes[1],/^[A-Z2-9]{4}(-[A-Z2-9]{4}){2}$$/);
+        });
+        test('拒绝容易产生无效邀请的站点地址',()=>{
+          const {publicOrigin}=require('../server');
+          for(const val of ['http://books.example.org','https://books.example.com','https://bad.test/a','https://name@books.test/'])
+            assert.throws(()=>publicOrigin(val));
+          assert.equal(publicOrigin('https://BOOKS.EXAMPLE.ORG/'),'https://books.example.org');
+        });
+        test('用真实启动入口读取密钥，登录后文件失效，启动不打印密钥',async t=>{
+          const {spawn,execFileSync}=require('node:child_process');
+          const dir=fs.mkdtempSync(path.join(os.tmpdir(),'book-start-'));
+          t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+          for(const item of ['server.js','game.js','sample.json','public','vendor'])
+            fs.cpSync(path.resolve(__dirname,'..',item),path.join(dir,item),{recursive:true});
+          const child=spawn(process.execPath,['server.js'],{cwd:dir,env:{...process.env,PORT:'0',PUBLIC_ORIGIN:'',CONTAINER_PROXY:''}});
+          t.after(()=>child.kill());
+          const line=await new Promise((resolve,reject)=>{
+            child.once('error',reject);
+            child.once('exit',()=>reject(new Error('无法启动服务')));
+            child.stdout.once('data',b=>resolve(b.toString()));
+          });
+          const url=line.match(/http:\/\/127\.0\.0\.1:\d+/)[0];
+          const readKey=()=>execFileSync(process.execPath,['server.js','--key'],{cwd:dir,encoding:'utf8'}).trim();
+          const key=readKey();
+          assert.match(key,/^[A-Z2-9]{4}(-[A-Z2-9]{4}){2}$$/);
+          assert(!line.includes(key));
+          const post=async body=>(await fetch(url+'/api',{method:'POST',headers:{'Content-Type':'application/json','X-Miye':'1',Origin:url},body:JSON.stringify(body)})).json();
+          const login=await post({action:'login',key});
+          assert(login.admin);
+          assert(!fs.existsSync(path.join(dir,'data/host-key.txt')));
+          await post({action:'logout',token:login.token});
+          assert.notEqual(readKey(),key);
+          assert((await post({action:'login',key:readKey()})).admin);
+          await new Promise(resolve=>{child.once('exit',resolve);child.kill();});
+        });
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/LICENSE
+
+                                         Apache License
+                                   Version 2.0, January 2004
+                                http://www.apache.org/licenses/
+
+           TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+           1. Definitions.
+
+              "License" shall mean the terms and conditions for use, reproduction,
+              and distribution as defined by Sections 1 through 9 of this document.
+
+              "Licensor" shall mean the copyright owner or entity authorized by
+              the copyright owner that is granting the License.
+
+              "Legal Entity" shall mean the union of the acting entity and all
+              other entities that control, are controlled by, or are under common
+              control with that entity. For the purposes of this definition,
+              "control" means (i) the power, direct or indirect, to cause the
+              direction or management of such entity, whether by contract or
+              otherwise, or (ii) ownership of fifty percent (50%) or more of the
+              outstanding shares, or (iii) beneficial ownership of such entity.
+
+              "You" (or "Your") shall mean an individual or Legal Entity
+              exercising permissions granted by this License.
+
+              "Source" form shall mean the preferred form for making modifications,
+              including but not limited to software source code, documentation
+              source, and configuration files.
+
+              "Object" form shall mean any form resulting from mechanical
+              transformation or translation of a Source form, including but
+              not limited to compiled object code, generated documentation,
+              and conversions to other media types.
+
+              "Work" shall mean the work of authorship, whether in Source or
+              Object form, made available under the License, as indicated by a
+              copyright notice that is included in or attached to the work
+              (an example is provided in the Appendix below).
+
+              "Derivative Works" shall mean any work, whether in Source or Object
+              form, that is based on (or derived from) the Work and for which the
+              editorial revisions, annotations, elaborations, or other modifications
+              represent, as a whole, an original work of authorship. For the purposes
+              of this License, Derivative Works shall not include works that remain
+              separable from, or merely link (or bind by name) to the interfaces of,
+              the Work and Derivative Works thereof.
+
+              "Contribution" shall mean any work of authorship, including
+              the original version of the Work and any modifications or additions
+              to that Work or Derivative Works thereof, that is intentionally
+              submitted to Licensor for inclusion in the Work by the copyright owner
+              or by an individual or Legal Entity authorized to submit on behalf of
+              the copyright owner. For the purposes of this definition, "submitted"
+              means any form of electronic, verbal, or written communication sent
+              to the Licensor or its representatives, including but not limited to
+              communication on electronic mailing lists, source code control systems,
+              and issue tracking systems that are managed by, or on behalf of, the
+              Licensor for the purpose of discussing and improving the Work, but
+              excluding communication that is conspicuously marked or otherwise
+              designated in writing by the copyright owner as "Not a Contribution."
+
+              "Contributor" shall mean Licensor and any individual or Legal Entity
+              on behalf of whom a Contribution has been received by Licensor and
+              subsequently incorporated within the Work.
+
+           2. Grant of Copyright License. Subject to the terms and conditions of
+              this License, each Contributor hereby grants to You a perpetual,
+              worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+              copyright license to reproduce, prepare Derivative Works of,
+              publicly display, publicly perform, sublicense, and distribute the
+              Work and such Derivative Works in Source or Object form.
+
+           3. Grant of Patent License. Subject to the terms and conditions of
+              this License, each Contributor hereby grants to You a perpetual,
+              worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+              (except as stated in this section) patent license to make, have made,
+              use, offer to sell, sell, import, and otherwise transfer the Work,
+              where such license applies only to those patent claims licensable
+              by such Contributor that are necessarily infringed by their
+              Contribution(s) alone or by combination of their Contribution(s)
+              with the Work to which such Contribution(s) was submitted. If You
+              institute patent litigation against any entity (including a
+              cross-claim or counterclaim in a lawsuit) alleging that the Work
+              or a Contribution incorporated within the Work constitutes direct
+              or contributory patent infringement, then any patent licenses
+              granted to You under this License for that Work shall terminate
+              as of the date such litigation is filed.
+
+           4. Redistribution. You may reproduce and distribute copies of the
+              Work or Derivative Works thereof in any medium, with or without
+              modifications, and in Source or Object form, provided that You
+              meet the following conditions:
+
+              (a) You must give any other recipients of the Work or
+                  Derivative Works a copy of this License; and
+
+              (b) You must cause any modified files to carry prominent notices
+                  stating that You changed the files; and
+
+              (c) You must retain, in the Source form of any Derivative Works
+                  that You distribute, all copyright, patent, trademark, and
+                  attribution notices from the Source form of the Work,
+                  excluding those notices that do not pertain to any part of
+                  the Derivative Works; and
+
+              (d) If the Work includes a "NOTICE" text file as part of its
+                  distribution, then any Derivative Works that You distribute must
+                  include a readable copy of the attribution notices contained
+                  within such NOTICE file, excluding those notices that do not
+                  pertain to any part of the Derivative Works, in at least one
+                  of the following places: within a NOTICE text file distributed
+                  as part of the Derivative Works; within the Source form or
+                  documentation, if provided along with the Derivative Works; or,
+                  within a display generated by the Derivative Works, if and
+                  wherever such third-party notices normally appear. The contents
+                  of the NOTICE file are for informational purposes only and
+                  do not modify the License. You may add Your own attribution
+                  notices within Derivative Works that You distribute, alongside
+                  or as an addendum to the NOTICE text from the Work, provided
+                  that such additional attribution notices cannot be construed
+                  as modifying the License.
+
+              You may add Your own copyright statement to Your modifications and
+              may provide additional or different license terms and conditions
+              for use, reproduction, or distribution of Your modifications, or
+              for any such Derivative Works as a whole, provided Your use,
+              reproduction, and distribution of the Work otherwise complies with
+              the conditions stated in this License.
+
+           5. Submission of Contributions. Unless You explicitly state otherwise,
+              any Contribution intentionally submitted for inclusion in the Work
+              by You to the Licensor shall be under the terms and conditions of
+              this License, without any additional terms or conditions.
+              Notwithstanding the above, nothing herein shall supersede or modify
+              the terms of any separate license agreement you may have executed
+              with Licensor regarding such Contributions.
+
+           6. Trademarks. This License does not grant permission to use the trade
+              names, trademarks, service marks, or product names of the Licensor,
+              except as required for reasonable and customary use in describing the
+              origin of the Work and reproducing the content of the NOTICE file.
+
+           7. Disclaimer of Warranty. Unless required by applicable law or
+              agreed to in writing, Licensor provides the Work (and each
+              Contributor provides its Contributions) on an "AS IS" BASIS,
+              WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+              implied, including, without limitation, any warranties or conditions
+              of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+              PARTICULAR PURPOSE. You are solely responsible for determining the
+              appropriateness of using or redistributing the Work and assume any
+              risks associated with Your exercise of permissions under this License.
+
+           8. Limitation of Liability. In no event and under no legal theory,
+              whether in tort (including negligence), contract, or otherwise,
+              unless required by applicable law (such as deliberate and grossly
+              negligent acts) or agreed to in writing, shall any Contributor be
+              liable to You for damages, including any direct, indirect, special,
+              incidental, or consequential damages of any character arising as a
+              result of this License or out of the use or inability to use the
+              Work (including but not limited to damages for loss of goodwill,
+              work stoppage, computer failure or malfunction, or any and all
+              other commercial damages or losses), even if such Contributor
+              has been advised of the possibility of such damages.
+
+           9. Accepting Warranty or Additional Liability. While redistributing
+              the Work or Derivative Works thereof, You may choose to offer,
+              and charge a fee for, acceptance of support, warranty, indemnity,
+              or other liability obligations and/or rights consistent with this
+              License. However, in accepting such obligations, You may act only
+              on Your own behalf and on Your sole responsibility, not on behalf
+              of any other Contributor, and only if You agree to indemnify,
+              defend, and hold each Contributor harmless for any liability
+              incurred by, or claims asserted against, such Contributor by reason
+              of your accepting any such warranty or additional liability.
+
+           END OF TERMS AND CONDITIONS
+
+           APPENDIX: How to apply the Apache License to your work.
+
+              To apply the Apache License to your work, attach the following
+              boilerplate notice, with the fields enclosed by brackets "[]"
+              replaced with your own identifying information. (Don't include
+              the brackets!)  The text should be enclosed in the appropriate
+              comment syntax for the file format. We also recommend that a
+              file or class name and description of purpose be included on the
+              same "printed page" as the copyright notice for easier
+              identification within third-party archives.
+
+           Copyright [yyyy] [name of copyright owner]
+
+           Licensed under the Apache License, Version 2.0 (the "License");
+           you may not use this file except in compliance with the License.
+           You may obtain a copy of the License at
+
+               http://www.apache.org/licenses/LICENSE-2.0
+
+           Unless required by applicable law or agreed to in writing, software
+           distributed under the License is distributed on an "AS IS" BASIS,
+           WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+           See the License for the specific language governing permissions and
+           limitations under the License.
+
+        ==============================================================
+        This product also include the following software:
+        ==============================================================
+
+         QRCode for JavaScript
+
+         Copyright (c) 2009 Kazuhiko Arase
+
+         URL: http://www.d-project.com/
+
+         Licensed under the MIT license:
+           http://www.opensource.org/licenses/mit-license.php
+
+         The word "QR Code" is registered trademark of 
+         DENSO WAVE INCORPORATED
+           http://www.denso-wave.com/qrcode/faqpatent-e.html
+
+        Located in ./vendor/QRCode
+        - project has been modified to work in Node and some refactoring was done for code cleanup
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/QRCode-LICENSE.txt
+        QRCode for JavaScript
+        Copyright (c) 2009 Kazuhiko Arase
+        Vendored from qrcode-terminal's Node.js port. See LICENSE for additional notices.
+
+        Permission is hereby granted, free of charge, to any person obtaining a copy
+        of this software and associated documentation files (the "Software"), to deal
+        in the Software without restriction, including without limitation the rights
+        to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        copies of the Software, and to permit persons to whom the Software is
+        furnished to do so, subject to the following conditions:
+
+        The above copyright notice and this permission notice shall be included in all
+        copies or substantial portions of the Software.
+
+        THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+        IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+        FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+        AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+        LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+        OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+        SOFTWARE.
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/QRCode/QR8bitByte.js
+        var QRMode = require('./QRMode');
+
+        function QR8bitByte(data) {
+        	this.mode = QRMode.MODE_8BIT_BYTE;
+        	this.data = data;
+        }
+
+        QR8bitByte.prototype = {
+
+        	getLength : function() {
+        		return this.data.length;
+        	},
+        	
+        	write : function(buffer) {
+        		for (var i = 0; i < this.data.length; i++) {
+        			// not JIS ...
+        			buffer.put(this.data.charCodeAt(i), 8);
+        		}
+        	}
+        };
+
+        module.exports = QR8bitByte;
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/QRCode/QRBitBuffer.js
+        function QRBitBuffer() {
+        	this.buffer = [];
+        	this.length = 0;
+        }
+
+        QRBitBuffer.prototype = {
+
+        	get : function(index) {
+        		var bufIndex = Math.floor(index / 8);
+        		return ( (this.buffer[bufIndex] >>> (7 - index % 8) ) & 1) == 1;
+        	},
+        	
+        	put : function(num, length) {
+        		for (var i = 0; i < length; i++) {
+        			this.putBit( ( (num >>> (length - i - 1) ) & 1) == 1);
+        		}
+        	},
+        	
+        	getLengthInBits : function() {
+        		return this.length;
+        	},
+        	
+        	putBit : function(bit) {
+        	
+        		var bufIndex = Math.floor(this.length / 8);
+        		if (this.buffer.length <= bufIndex) {
+        			this.buffer.push(0);
+        		}
+        	
+        		if (bit) {
+        			this.buffer[bufIndex] |= (0x80 >>> (this.length % 8) );
+        		}
+        	
+        		this.length++;
+        	}
+        };
+
+        module.exports = QRBitBuffer;
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/QRCode/QRErrorCorrectLevel.js
+        module.exports = {
+        	L : 1,
+        	M : 0,
+        	Q : 3,
+        	H : 2
+        };
+
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/QRCode/QRMaskPattern.js
+        module.exports = {
+        	PATTERN000 : 0,
+        	PATTERN001 : 1,
+        	PATTERN010 : 2,
+        	PATTERN011 : 3,
+        	PATTERN100 : 4,
+        	PATTERN101 : 5,
+        	PATTERN110 : 6,
+        	PATTERN111 : 7
+        };
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/QRCode/QRMath.js
+        var QRMath = {
+
+        	glog : function(n) {
+        	
+        		if (n < 1) {
+        			throw new Error("glog(" + n + ")");
+        		}
+        		
+        		return QRMath.LOG_TABLE[n];
+        	},
+        	
+        	gexp : function(n) {
+        	
+        		while (n < 0) {
+        			n += 255;
+        		}
+        	
+        		while (n >= 256) {
+        			n -= 255;
+        		}
+        	
+        		return QRMath.EXP_TABLE[n];
+        	},
+        	
+        	EXP_TABLE : new Array(256),
+        	
+        	LOG_TABLE : new Array(256)
+
+        };
+        	
+        for (var i = 0; i < 8; i++) {
+        	QRMath.EXP_TABLE[i] = 1 << i;
+        }
+        for (var i = 8; i < 256; i++) {
+        	QRMath.EXP_TABLE[i] = QRMath.EXP_TABLE[i - 4]
+        		^ QRMath.EXP_TABLE[i - 5]
+        		^ QRMath.EXP_TABLE[i - 6]
+        		^ QRMath.EXP_TABLE[i - 8];
+        }
+        for (var i = 0; i < 255; i++) {
+        	QRMath.LOG_TABLE[QRMath.EXP_TABLE[i] ] = i;
+        }
+
+        module.exports = QRMath;
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/QRCode/QRMode.js
+        module.exports = {
+            MODE_NUMBER :       1 << 0,
+            MODE_ALPHA_NUM :    1 << 1,
+            MODE_8BIT_BYTE :    1 << 2,
+            MODE_KANJI :        1 << 3
+        };
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/QRCode/QRPolynomial.js
+        var QRMath = require('./QRMath');
+
+        function QRPolynomial(num, shift) {
+        	if (num.length === undefined) {
+        		throw new Error(num.length + "/" + shift);
+        	}
+
+        	var offset = 0;
+
+        	while (offset < num.length && num[offset] === 0) {
+        		offset++;
+        	}
+
+        	this.num = new Array(num.length - offset + shift);
+        	for (var i = 0; i < num.length - offset; i++) {
+        		this.num[i] = num[i + offset];
+        	}
+        }
+
+        QRPolynomial.prototype = {
+
+        	get : function(index) {
+        		return this.num[index];
+        	},
+        	
+        	getLength : function() {
+        		return this.num.length;
+        	},
+        	
+        	multiply : function(e) {
+        	
+        		var num = new Array(this.getLength() + e.getLength() - 1);
+        	
+        		for (var i = 0; i < this.getLength(); i++) {
+        			for (var j = 0; j < e.getLength(); j++) {
+        				num[i + j] ^= QRMath.gexp(QRMath.glog(this.get(i) ) + QRMath.glog(e.get(j) ) );
+        			}
+        		}
+        	
+        		return new QRPolynomial(num, 0);
+        	},
+        	
+        	mod : function(e) {
+        	
+        		if (this.getLength() - e.getLength() < 0) {
+        			return this;
+        		}
+        	
+        		var ratio = QRMath.glog(this.get(0) ) - QRMath.glog(e.get(0) );
+        	
+        		var num = new Array(this.getLength() );
+        		
+        		for (var i = 0; i < this.getLength(); i++) {
+        			num[i] = this.get(i);
+        		}
+        		
+        		for (var x = 0; x < e.getLength(); x++) {
+        			num[x] ^= QRMath.gexp(QRMath.glog(e.get(x) ) + ratio);
+        		}
+        	
+        		// recursive call
+        		return new QRPolynomial(num, 0).mod(e);
+        	}
+        };
+
+        module.exports = QRPolynomial;
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/QRCode/QRRSBlock.js
+        var QRErrorCorrectLevel = require('./QRErrorCorrectLevel');
+
+        function QRRSBlock(totalCount, dataCount) {
+        	this.totalCount = totalCount;
+        	this.dataCount  = dataCount;
+        }
+
+        QRRSBlock.RS_BLOCK_TABLE = [
+
+        	// L
+        	// M
+        	// Q
+        	// H
+
+        	// 1
+        	[1, 26, 19],
+        	[1, 26, 16],
+        	[1, 26, 13],
+        	[1, 26, 9],
+        	
+        	// 2
+        	[1, 44, 34],
+        	[1, 44, 28],
+        	[1, 44, 22],
+        	[1, 44, 16],
+
+        	// 3
+        	[1, 70, 55],
+        	[1, 70, 44],
+        	[2, 35, 17],
+        	[2, 35, 13],
+
+        	// 4		
+        	[1, 100, 80],
+        	[2, 50, 32],
+        	[2, 50, 24],
+        	[4, 25, 9],
+        	
+        	// 5
+        	[1, 134, 108],
+        	[2, 67, 43],
+        	[2, 33, 15, 2, 34, 16],
+        	[2, 33, 11, 2, 34, 12],
+        	
+        	// 6
+        	[2, 86, 68],
+        	[4, 43, 27],
+        	[4, 43, 19],
+        	[4, 43, 15],
+        	
+        	// 7		
+        	[2, 98, 78],
+        	[4, 49, 31],
+        	[2, 32, 14, 4, 33, 15],
+        	[4, 39, 13, 1, 40, 14],
+        	
+        	// 8
+        	[2, 121, 97],
+        	[2, 60, 38, 2, 61, 39],
+        	[4, 40, 18, 2, 41, 19],
+        	[4, 40, 14, 2, 41, 15],
+        	
+        	// 9
+        	[2, 146, 116],
+        	[3, 58, 36, 2, 59, 37],
+        	[4, 36, 16, 4, 37, 17],
+        	[4, 36, 12, 4, 37, 13],
+        	
+        	// 10		
+        	[2, 86, 68, 2, 87, 69],
+        	[4, 69, 43, 1, 70, 44],
+        	[6, 43, 19, 2, 44, 20],
+        	[6, 43, 15, 2, 44, 16],
+
+        	// 11
+        	[4, 101, 81],
+        	[1, 80, 50, 4, 81, 51],
+        	[4, 50, 22, 4, 51, 23],
+        	[3, 36, 12, 8, 37, 13],
+
+        	// 12
+        	[2, 116, 92, 2, 117, 93],
+        	[6, 58, 36, 2, 59, 37],
+        	[4, 46, 20, 6, 47, 21],
+        	[7, 42, 14, 4, 43, 15],
+
+        	// 13
+        	[4, 133, 107],
+        	[8, 59, 37, 1, 60, 38],
+        	[8, 44, 20, 4, 45, 21],
+        	[12, 33, 11, 4, 34, 12],
+
+        	// 14
+        	[3, 145, 115, 1, 146, 116],
+        	[4, 64, 40, 5, 65, 41],
+        	[11, 36, 16, 5, 37, 17],
+        	[11, 36, 12, 5, 37, 13],
+
+        	// 15
+        	[5, 109, 87, 1, 110, 88],
+        	[5, 65, 41, 5, 66, 42],
+        	[5, 54, 24, 7, 55, 25],
+        	[11, 36, 12],
+
+        	// 16
+        	[5, 122, 98, 1, 123, 99],
+        	[7, 73, 45, 3, 74, 46],
+        	[15, 43, 19, 2, 44, 20],
+        	[3, 45, 15, 13, 46, 16],
+
+        	// 17
+        	[1, 135, 107, 5, 136, 108],
+        	[10, 74, 46, 1, 75, 47],
+        	[1, 50, 22, 15, 51, 23],
+        	[2, 42, 14, 17, 43, 15],
+
+        	// 18
+        	[5, 150, 120, 1, 151, 121],
+        	[9, 69, 43, 4, 70, 44],
+        	[17, 50, 22, 1, 51, 23],
+        	[2, 42, 14, 19, 43, 15],
+
+        	// 19
+        	[3, 141, 113, 4, 142, 114],
+        	[3, 70, 44, 11, 71, 45],
+        	[17, 47, 21, 4, 48, 22],
+        	[9, 39, 13, 16, 40, 14],
+
+        	// 20
+        	[3, 135, 107, 5, 136, 108],
+        	[3, 67, 41, 13, 68, 42],
+        	[15, 54, 24, 5, 55, 25],
+        	[15, 43, 15, 10, 44, 16],
+
+        	// 21
+        	[4, 144, 116, 4, 145, 117],
+        	[17, 68, 42],
+        	[17, 50, 22, 6, 51, 23],
+        	[19, 46, 16, 6, 47, 17],
+
+        	// 22
+        	[2, 139, 111, 7, 140, 112],
+        	[17, 74, 46],
+        	[7, 54, 24, 16, 55, 25],
+        	[34, 37, 13],
+
+        	// 23
+        	[4, 151, 121, 5, 152, 122],
+        	[4, 75, 47, 14, 76, 48],
+        	[11, 54, 24, 14, 55, 25],
+        	[16, 45, 15, 14, 46, 16],
+
+        	// 24
+        	[6, 147, 117, 4, 148, 118],
+        	[6, 73, 45, 14, 74, 46],
+        	[11, 54, 24, 16, 55, 25],
+        	[30, 46, 16, 2, 47, 17],
+
+        	// 25
+        	[8, 132, 106, 4, 133, 107],
+        	[8, 75, 47, 13, 76, 48],
+        	[7, 54, 24, 22, 55, 25],
+        	[22, 45, 15, 13, 46, 16],
+
+        	// 26
+        	[10, 142, 114, 2, 143, 115],
+        	[19, 74, 46, 4, 75, 47],
+        	[28, 50, 22, 6, 51, 23],
+        	[33, 46, 16, 4, 47, 17],
+
+        	// 27
+        	[8, 152, 122, 4, 153, 123],
+        	[22, 73, 45, 3, 74, 46],
+        	[8, 53, 23, 26, 54, 24],
+        	[12, 45, 15, 28, 46, 16],
+
+        	// 28
+        	[3, 147, 117, 10, 148, 118],
+        	[3, 73, 45, 23, 74, 46],
+        	[4, 54, 24, 31, 55, 25],
+        	[11, 45, 15, 31, 46, 16],
+
+        	// 29
+        	[7, 146, 116, 7, 147, 117],
+        	[21, 73, 45, 7, 74, 46],
+        	[1, 53, 23, 37, 54, 24],
+        	[19, 45, 15, 26, 46, 16],
+
+        	// 30
+        	[5, 145, 115, 10, 146, 116],
+        	[19, 75, 47, 10, 76, 48],
+        	[15, 54, 24, 25, 55, 25],
+        	[23, 45, 15, 25, 46, 16],
+
+        	// 31
+        	[13, 145, 115, 3, 146, 116],
+        	[2, 74, 46, 29, 75, 47],
+        	[42, 54, 24, 1, 55, 25],
+        	[23, 45, 15, 28, 46, 16],
+
+        	// 32
+        	[17, 145, 115],
+        	[10, 74, 46, 23, 75, 47],
+        	[10, 54, 24, 35, 55, 25],
+        	[19, 45, 15, 35, 46, 16],
+
+        	// 33
+        	[17, 145, 115, 1, 146, 116],
+        	[14, 74, 46, 21, 75, 47],
+        	[29, 54, 24, 19, 55, 25],
+        	[11, 45, 15, 46, 46, 16],
+
+        	// 34
+        	[13, 145, 115, 6, 146, 116],
+        	[14, 74, 46, 23, 75, 47],
+        	[44, 54, 24, 7, 55, 25],
+        	[59, 46, 16, 1, 47, 17],
+
+        	// 35
+        	[12, 151, 121, 7, 152, 122],
+        	[12, 75, 47, 26, 76, 48],
+        	[39, 54, 24, 14, 55, 25],
+        	[22, 45, 15, 41, 46, 16],
+
+        	// 36
+        	[6, 151, 121, 14, 152, 122],
+        	[6, 75, 47, 34, 76, 48],
+        	[46, 54, 24, 10, 55, 25],
+        	[2, 45, 15, 64, 46, 16],
+
+        	// 37
+        	[17, 152, 122, 4, 153, 123],
+        	[29, 74, 46, 14, 75, 47],
+        	[49, 54, 24, 10, 55, 25],
+        	[24, 45, 15, 46, 46, 16],
+
+        	// 38
+        	[4, 152, 122, 18, 153, 123],
+        	[13, 74, 46, 32, 75, 47],
+        	[48, 54, 24, 14, 55, 25],
+        	[42, 45, 15, 32, 46, 16],
+
+        	// 39
+        	[20, 147, 117, 4, 148, 118],
+        	[40, 75, 47, 7, 76, 48],
+        	[43, 54, 24, 22, 55, 25],
+        	[10, 45, 15, 67, 46, 16],
+
+        	// 40
+        	[19, 148, 118, 6, 149, 119],
+        	[18, 75, 47, 31, 76, 48],
+        	[34, 54, 24, 34, 55, 25],
+        	[20, 45, 15, 61, 46, 16]
+        ];
+
+        QRRSBlock.getRSBlocks = function(typeNumber, errorCorrectLevel) {
+        	
+        	var rsBlock = QRRSBlock.getRsBlockTable(typeNumber, errorCorrectLevel);
+        	
+        	if (rsBlock === undefined) {
+        		throw new Error("bad rs block @ typeNumber:" + typeNumber + "/errorCorrectLevel:" + errorCorrectLevel);
+        	}
+
+        	var length = rsBlock.length / 3;
+        	
+        	var list = [];
+        	
+        	for (var i = 0; i < length; i++) {
+
+        		var count = rsBlock[i * 3 + 0];
+        		var totalCount = rsBlock[i * 3 + 1];
+        		var dataCount  = rsBlock[i * 3 + 2];
+
+        		for (var j = 0; j < count; j++) {
+        			list.push(new QRRSBlock(totalCount, dataCount) );	
+        		}
+        	}
+        	
+        	return list;
+        };
+
+        QRRSBlock.getRsBlockTable = function(typeNumber, errorCorrectLevel) {
+
+        	switch(errorCorrectLevel) {
+        	case QRErrorCorrectLevel.L :
+        		return QRRSBlock.RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 0];
+        	case QRErrorCorrectLevel.M :
+        		return QRRSBlock.RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 1];
+        	case QRErrorCorrectLevel.Q :
+        		return QRRSBlock.RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 2];
+        	case QRErrorCorrectLevel.H :
+        		return QRRSBlock.RS_BLOCK_TABLE[(typeNumber - 1) * 4 + 3];
+        	default :
+        		return undefined;
+        	}
+        };
+
+        module.exports = QRRSBlock;
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/QRCode/QRUtil.js
+        var QRMode = require('./QRMode');
+        var QRPolynomial = require('./QRPolynomial');
+        var QRMath = require('./QRMath');
+        var QRMaskPattern = require('./QRMaskPattern');
+
+        var QRUtil = {
+
+            PATTERN_POSITION_TABLE : [
+                [],
+                [6, 18],
+                [6, 22],
+                [6, 26],
+                [6, 30],
+                [6, 34],
+                [6, 22, 38],
+                [6, 24, 42],
+                [6, 26, 46],
+                [6, 28, 50],
+                [6, 30, 54],        
+                [6, 32, 58],
+                [6, 34, 62],
+                [6, 26, 46, 66],
+                [6, 26, 48, 70],
+                [6, 26, 50, 74],
+                [6, 30, 54, 78],
+                [6, 30, 56, 82],
+                [6, 30, 58, 86],
+                [6, 34, 62, 90],
+                [6, 28, 50, 72, 94],
+                [6, 26, 50, 74, 98],
+                [6, 30, 54, 78, 102],
+                [6, 28, 54, 80, 106],
+                [6, 32, 58, 84, 110],
+                [6, 30, 58, 86, 114],
+                [6, 34, 62, 90, 118],
+                [6, 26, 50, 74, 98, 122],
+                [6, 30, 54, 78, 102, 126],
+                [6, 26, 52, 78, 104, 130],
+                [6, 30, 56, 82, 108, 134],
+                [6, 34, 60, 86, 112, 138],
+                [6, 30, 58, 86, 114, 142],
+                [6, 34, 62, 90, 118, 146],
+                [6, 30, 54, 78, 102, 126, 150],
+                [6, 24, 50, 76, 102, 128, 154],
+                [6, 28, 54, 80, 106, 132, 158],
+                [6, 32, 58, 84, 110, 136, 162],
+                [6, 26, 54, 82, 110, 138, 166],
+                [6, 30, 58, 86, 114, 142, 170]
+            ],
+
+            G15 : (1 << 10) | (1 << 8) | (1 << 5) | (1 << 4) | (1 << 2) | (1 << 1) | (1 << 0),
+            G18 : (1 << 12) | (1 << 11) | (1 << 10) | (1 << 9) | (1 << 8) | (1 << 5) | (1 << 2) | (1 << 0),
+            G15_MASK : (1 << 14) | (1 << 12) | (1 << 10)    | (1 << 4) | (1 << 1),
+
+            getBCHTypeInfo : function(data) {
+                var d = data << 10;
+                while (QRUtil.getBCHDigit(d) - QRUtil.getBCHDigit(QRUtil.G15) >= 0) {
+                    d ^= (QRUtil.G15 << (QRUtil.getBCHDigit(d) - QRUtil.getBCHDigit(QRUtil.G15) ) );    
+                }
+                return ( (data << 10) | d) ^ QRUtil.G15_MASK;
+            },
+
+            getBCHTypeNumber : function(data) {
+                var d = data << 12;
+                while (QRUtil.getBCHDigit(d) - QRUtil.getBCHDigit(QRUtil.G18) >= 0) {
+                    d ^= (QRUtil.G18 << (QRUtil.getBCHDigit(d) - QRUtil.getBCHDigit(QRUtil.G18) ) );    
+                }
+                return (data << 12) | d;
+            },
+
+            getBCHDigit : function(data) {
+
+                var digit = 0;
+
+                while (data !== 0) {
+                    digit++;
+                    data >>>= 1;
+                }
+
+                return digit;
+            },
+
+            getPatternPosition : function(typeNumber) {
+                return QRUtil.PATTERN_POSITION_TABLE[typeNumber - 1];
+            },
+
+            getMask : function(maskPattern, i, j) {
+                
+                switch (maskPattern) {
+                    
+                case QRMaskPattern.PATTERN000 : return (i + j) % 2 === 0;
+                case QRMaskPattern.PATTERN001 : return i % 2 === 0;
+                case QRMaskPattern.PATTERN010 : return j % 3 === 0;
+                case QRMaskPattern.PATTERN011 : return (i + j) % 3 === 0;
+                case QRMaskPattern.PATTERN100 : return (Math.floor(i / 2) + Math.floor(j / 3) ) % 2 === 0;
+                case QRMaskPattern.PATTERN101 : return (i * j) % 2 + (i * j) % 3 === 0;
+                case QRMaskPattern.PATTERN110 : return ( (i * j) % 2 + (i * j) % 3) % 2 === 0;
+                case QRMaskPattern.PATTERN111 : return ( (i * j) % 3 + (i + j) % 2) % 2 === 0;
+
+                default :
+                    throw new Error("bad maskPattern:" + maskPattern);
+                }
+            },
+
+            getErrorCorrectPolynomial : function(errorCorrectLength) {
+
+                var a = new QRPolynomial([1], 0);
+
+                for (var i = 0; i < errorCorrectLength; i++) {
+                    a = a.multiply(new QRPolynomial([1, QRMath.gexp(i)], 0) );
+                }
+
+                return a;
+            },
+
+            getLengthInBits : function(mode, type) {
+
+                if (1 <= type && type < 10) {
+
+                    // 1 - 9
+
+                    switch(mode) {
+                    case QRMode.MODE_NUMBER     : return 10;
+                    case QRMode.MODE_ALPHA_NUM  : return 9;
+                    case QRMode.MODE_8BIT_BYTE  : return 8;
+                    case QRMode.MODE_KANJI      : return 8;
+                    default :
+                        throw new Error("mode:" + mode);
+                    }
+
+                } else if (type < 27) {
+
+                    // 10 - 26
+
+                    switch(mode) {
+                    case QRMode.MODE_NUMBER     : return 12;
+                    case QRMode.MODE_ALPHA_NUM  : return 11;
+                    case QRMode.MODE_8BIT_BYTE  : return 16;
+                    case QRMode.MODE_KANJI      : return 10;
+                    default :
+                        throw new Error("mode:" + mode);
+                    }
+
+                } else if (type < 41) {
+
+                    // 27 - 40
+
+                    switch(mode) {
+                    case QRMode.MODE_NUMBER     : return 14;
+                    case QRMode.MODE_ALPHA_NUM  : return 13;
+                    case QRMode.MODE_8BIT_BYTE  : return 16;
+                    case QRMode.MODE_KANJI      : return 12;
+                    default :
+                        throw new Error("mode:" + mode);
+                    }
+
+                } else {
+                    throw new Error("type:" + type);
+                }
+            },
+
+            getLostPoint : function(qrCode) {
+                
+                var moduleCount = qrCode.getModuleCount();
+                var lostPoint = 0;
+                var row = 0; 
+                var col = 0;
+
+                
+                // LEVEL1
+                
+                for (row = 0; row < moduleCount; row++) {
+
+                    for (col = 0; col < moduleCount; col++) {
+
+                        var sameCount = 0;
+                        var dark = qrCode.isDark(row, col);
+
+                        for (var r = -1; r <= 1; r++) {
+
+                            if (row + r < 0 || moduleCount <= row + r) {
+                                continue;
+                            }
+
+                            for (var c = -1; c <= 1; c++) {
+
+                                if (col + c < 0 || moduleCount <= col + c) {
+                                    continue;
+                                }
+
+                                if (r === 0 && c === 0) {
+                                    continue;
+                                }
+
+                                if (dark === qrCode.isDark(row + r, col + c) ) {
+                                    sameCount++;
+                                }
+                            }
+                        }
+
+                        if (sameCount > 5) {
+                            lostPoint += (3 + sameCount - 5);
+                        }
+                    }
+                }
+
+                // LEVEL2
+
+                for (row = 0; row < moduleCount - 1; row++) {
+                    for (col = 0; col < moduleCount - 1; col++) {
+                        var count = 0;
+                        if (qrCode.isDark(row,     col    ) ) count++;
+                        if (qrCode.isDark(row + 1, col    ) ) count++;
+                        if (qrCode.isDark(row,     col + 1) ) count++;
+                        if (qrCode.isDark(row + 1, col + 1) ) count++;
+                        if (count === 0 || count === 4) {
+                            lostPoint += 3;
+                        }
+                    }
+                }
+
+                // LEVEL3
+
+                for (row = 0; row < moduleCount; row++) {
+                    for (col = 0; col < moduleCount - 6; col++) {
+                        if (qrCode.isDark(row, col) && 
+                                !qrCode.isDark(row, col + 1) && 
+                                 qrCode.isDark(row, col + 2) && 
+                                 qrCode.isDark(row, col + 3) && 
+                                 qrCode.isDark(row, col + 4) && 
+                                !qrCode.isDark(row, col + 5) && 
+                                 qrCode.isDark(row, col + 6) ) {
+                            lostPoint += 40;
+                        }
+                    }
+                }
+
+                for (col = 0; col < moduleCount; col++) {
+                    for (row = 0; row < moduleCount - 6; row++) {
+                        if (qrCode.isDark(row, col) &&
+                                !qrCode.isDark(row + 1, col) &&
+                                 qrCode.isDark(row + 2, col) &&
+                                 qrCode.isDark(row + 3, col) &&
+                                 qrCode.isDark(row + 4, col) &&
+                                !qrCode.isDark(row + 5, col) &&
+                                 qrCode.isDark(row + 6, col) ) {
+                            lostPoint += 40;
+                        }
+                    }
+                }
+
+                // LEVEL4
+                
+                var darkCount = 0;
+
+                for (col = 0; col < moduleCount; col++) {
+                    for (row = 0; row < moduleCount; row++) {
+                        if (qrCode.isDark(row, col) ) {
+                            darkCount++;
+                        }
+                    }
+                }
+                
+                var ratio = Math.abs(100 * darkCount / moduleCount / moduleCount - 50) / 5;
+                lostPoint += ratio * 10;
+
+                return lostPoint;       
+            }
+
+        };
+
+        module.exports = QRUtil;
+        BOOK_FILE_END
+        COPY <<'BOOK_FILE_END' /app/vendor/QRCode/index.js
+        //---------------------------------------------------------------------
+        // QRCode for JavaScript
+        //
+        // Copyright (c) 2009 Kazuhiko Arase
+        //
+        // URL: http://www.d-project.com/
+        //
+        // Licensed under the MIT license:
+        //   http://www.opensource.org/licenses/mit-license.php
+        //
+        // The word "QR Code" is registered trademark of 
+        // DENSO WAVE INCORPORATED
+        //   http://www.denso-wave.com/qrcode/faqpatent-e.html
+        //
+        //---------------------------------------------------------------------
+        // Modified to work in node for this project (and some refactoring)
+        //---------------------------------------------------------------------
+
+        var QR8bitByte = require('./QR8bitByte');
+        var QRUtil = require('./QRUtil');
+        var QRPolynomial = require('./QRPolynomial');
+        var QRRSBlock = require('./QRRSBlock');
+        var QRBitBuffer = require('./QRBitBuffer');
+
+        function QRCode(typeNumber, errorCorrectLevel) {
+        	this.typeNumber = typeNumber;
+        	this.errorCorrectLevel = errorCorrectLevel;
+        	this.modules = null;
+        	this.moduleCount = 0;
+        	this.dataCache = null;
+        	this.dataList = [];
+        }
+
+        QRCode.prototype = {
+        	
+        	addData : function(data) {
+        		var newData = new QR8bitByte(data);
+        		this.dataList.push(newData);
+        		this.dataCache = null;
+        	},
+        	
+        	isDark : function(row, col) {
+        		if (row < 0 || this.moduleCount <= row || col < 0 || this.moduleCount <= col) {
+        			throw new Error(row + "," + col);
+        		}
+        		return this.modules[row][col];
+        	},
+
+        	getModuleCount : function() {
+        		return this.moduleCount;
+        	},
+        	
+        	make : function() {
+        		// Calculate automatically typeNumber if provided is < 1
+        		if (this.typeNumber < 1 ){
+        			var typeNumber = 1;
+        			for (typeNumber = 1; typeNumber < 40; typeNumber++) {
+        				var rsBlocks = QRRSBlock.getRSBlocks(typeNumber, this.errorCorrectLevel);
+
+        				var buffer = new QRBitBuffer();
+        				var totalDataCount = 0;
+        				for (var i = 0; i < rsBlocks.length; i++) {
+        					totalDataCount += rsBlocks[i].dataCount;
+        				}
+
+        				for (var x = 0; x < this.dataList.length; x++) {
+        					var data = this.dataList[x];
+        					buffer.put(data.mode, 4);
+        					buffer.put(data.getLength(), QRUtil.getLengthInBits(data.mode, typeNumber) );
+        					data.write(buffer);
+        				}
+        				if (buffer.getLengthInBits() <= totalDataCount * 8)
+        					break;
+        			}
+        			this.typeNumber = typeNumber;
+        		}
+        		this.makeImpl(false, this.getBestMaskPattern() );
+        	},
+        	
+        	makeImpl : function(test, maskPattern) {
+        		
+        		this.moduleCount = this.typeNumber * 4 + 17;
+        		this.modules = new Array(this.moduleCount);
+        		
+        		for (var row = 0; row < this.moduleCount; row++) {
+        			
+        			this.modules[row] = new Array(this.moduleCount);
+        			
+        			for (var col = 0; col < this.moduleCount; col++) {
+        				this.modules[row][col] = null;//(col + row) % 3;
+        			}
+        		}
+        	
+        		this.setupPositionProbePattern(0, 0);
+        		this.setupPositionProbePattern(this.moduleCount - 7, 0);
+        		this.setupPositionProbePattern(0, this.moduleCount - 7);
+        		this.setupPositionAdjustPattern();
+        		this.setupTimingPattern();
+        		this.setupTypeInfo(test, maskPattern);
+        		
+        		if (this.typeNumber >= 7) {
+        			this.setupTypeNumber(test);
+        		}
+        	
+        		if (this.dataCache === null) {
+        			this.dataCache = QRCode.createData(this.typeNumber, this.errorCorrectLevel, this.dataList);
+        		}
+        	
+        		this.mapData(this.dataCache, maskPattern);
+        	},
+
+        	setupPositionProbePattern : function(row, col)  {
+        		
+        		for (var r = -1; r <= 7; r++) {
+        			
+        			if (row + r <= -1 || this.moduleCount <= row + r) continue;
+        			
+        			for (var c = -1; c <= 7; c++) {
+        				
+        				if (col + c <= -1 || this.moduleCount <= col + c) continue;
+        				
+        				if ( (0 <= r && r <= 6 && (c === 0 || c === 6) ) || 
+                             (0 <= c && c <= 6 && (r === 0 || r === 6) ) || 
+                             (2 <= r && r <= 4 && 2 <= c && c <= 4) ) {
+        					this.modules[row + r][col + c] = true;
+        				} else {
+        					this.modules[row + r][col + c] = false;
+        				}
+        			}		
+        		}		
+        	},
+        	
+        	getBestMaskPattern : function() {
+        	
+        		var minLostPoint = 0;
+        		var pattern = 0;
+        	
+        		for (var i = 0; i < 8; i++) {
+        			
+        			this.makeImpl(true, i);
+        	
+        			var lostPoint = QRUtil.getLostPoint(this);
+        	
+        			if (i === 0 || minLostPoint >  lostPoint) {
+        				minLostPoint = lostPoint;
+        				pattern = i;
+        			}
+        		}
+        	
+        		return pattern;
+        	},
+        	
+        	createMovieClip : function(target_mc, instance_name, depth) {
+        	
+        		var qr_mc = target_mc.createEmptyMovieClip(instance_name, depth);
+        		var cs = 1;
+        	
+        		this.make();
+
+        		for (var row = 0; row < this.modules.length; row++) {
+        			
+        			var y = row * cs;
+        			
+        			for (var col = 0; col < this.modules[row].length; col++) {
+        	
+        				var x = col * cs;
+        				var dark = this.modules[row][col];
+        			
+        				if (dark) {
+        					qr_mc.beginFill(0, 100);
+        					qr_mc.moveTo(x, y);
+        					qr_mc.lineTo(x + cs, y);
+        					qr_mc.lineTo(x + cs, y + cs);
+        					qr_mc.lineTo(x, y + cs);
+        					qr_mc.endFill();
+        				}
+        			}
+        		}
+        		
+        		return qr_mc;
+        	},
+
+        	setupTimingPattern : function() {
+        		
+        		for (var r = 8; r < this.moduleCount - 8; r++) {
+        			if (this.modules[r][6] !== null) {
+        				continue;
+        			}
+        			this.modules[r][6] = (r % 2 === 0);
+        		}
+        	
+        		for (var c = 8; c < this.moduleCount - 8; c++) {
+        			if (this.modules[6][c] !== null) {
+        				continue;
+        			}
+        			this.modules[6][c] = (c % 2 === 0);
+        		}
+        	},
+        	
+        	setupPositionAdjustPattern : function() {
+        	
+        		var pos = QRUtil.getPatternPosition(this.typeNumber);
+        		
+        		for (var i = 0; i < pos.length; i++) {
+        		
+        			for (var j = 0; j < pos.length; j++) {
+        			
+        				var row = pos[i];
+        				var col = pos[j];
+        				
+        				if (this.modules[row][col] !== null) {
+        					continue;
+        				}
+        				
+        				for (var r = -2; r <= 2; r++) {
+        				
+        					for (var c = -2; c <= 2; c++) {
+        					
+        						if (Math.abs(r) === 2 || 
+                                    Math.abs(c) === 2 ||
+                                    (r === 0 && c === 0) ) {
+        							this.modules[row + r][col + c] = true;
+        						} else {
+        							this.modules[row + r][col + c] = false;
+        						}
+        					}
+        				}
+        			}
+        		}
+        	},
+        	
+        	setupTypeNumber : function(test) {
+        	
+        		var bits = QRUtil.getBCHTypeNumber(this.typeNumber);
+                var mod;
+        	
+        		for (var i = 0; i < 18; i++) {
+        			mod = (!test && ( (bits >> i) & 1) === 1);
+        			this.modules[Math.floor(i / 3)][i % 3 + this.moduleCount - 8 - 3] = mod;
+        		}
+        	
+        		for (var x = 0; x < 18; x++) {
+        			mod = (!test && ( (bits >> x) & 1) === 1);
+        			this.modules[x % 3 + this.moduleCount - 8 - 3][Math.floor(x / 3)] = mod;
+        		}
+        	},
+        	
+        	setupTypeInfo : function(test, maskPattern) {
+        	
+        		var data = (this.errorCorrectLevel << 3) | maskPattern;
+        		var bits = QRUtil.getBCHTypeInfo(data);
+                var mod;
+        	
+        		// vertical		
+        		for (var v = 0; v < 15; v++) {
+        	
+        			mod = (!test && ( (bits >> v) & 1) === 1);
+        	
+        			if (v < 6) {
+        				this.modules[v][8] = mod;
+        			} else if (v < 8) {
+        				this.modules[v + 1][8] = mod;
+        			} else {
+        				this.modules[this.moduleCount - 15 + v][8] = mod;
+        			}
+        		}
+        	
+        		// horizontal
+        		for (var h = 0; h < 15; h++) {
+        	
+        			mod = (!test && ( (bits >> h) & 1) === 1);
+        			
+        			if (h < 8) {
+        				this.modules[8][this.moduleCount - h - 1] = mod;
+        			} else if (h < 9) {
+        				this.modules[8][15 - h - 1 + 1] = mod;
+        			} else {
+        				this.modules[8][15 - h - 1] = mod;
+        			}
+        		}
+        	
+        		// fixed module
+        		this.modules[this.moduleCount - 8][8] = (!test);
+        	
+        	},
+        	
+        	mapData : function(data, maskPattern) {
+        		
+        		var inc = -1;
+        		var row = this.moduleCount - 1;
+        		var bitIndex = 7;
+        		var byteIndex = 0;
+        		
+        		for (var col = this.moduleCount - 1; col > 0; col -= 2) {
+        	
+        			if (col === 6) col--;
+        	
+        			while (true) {
+        	
+        				for (var c = 0; c < 2; c++) {
+        					
+        					if (this.modules[row][col - c] === null) {
+        						
+        						var dark = false;
+        	
+        						if (byteIndex < data.length) {
+        							dark = ( ( (data[byteIndex] >>> bitIndex) & 1) === 1);
+        						}
+        	
+        						var mask = QRUtil.getMask(maskPattern, row, col - c);
+        	
+        						if (mask) {
+        							dark = !dark;
+        						}
+        						
+        						this.modules[row][col - c] = dark;
+        						bitIndex--;
+        	
+        						if (bitIndex === -1) {
+        							byteIndex++;
+        							bitIndex = 7;
+        						}
+        					}
+        				}
+        								
+        				row += inc;
+        	
+        				if (row < 0 || this.moduleCount <= row) {
+        					row -= inc;
+        					inc = -inc;
+        					break;
+        				}
+        			}
+        		}
+        		
+        	}
+
+        };
+
+        QRCode.PAD0 = 0xEC;
+        QRCode.PAD1 = 0x11;
+
+        QRCode.createData = function(typeNumber, errorCorrectLevel, dataList) {
+        	
+        	var rsBlocks = QRRSBlock.getRSBlocks(typeNumber, errorCorrectLevel);
+        	
+        	var buffer = new QRBitBuffer();
+        	
+        	for (var i = 0; i < dataList.length; i++) {
+        		var data = dataList[i];
+        		buffer.put(data.mode, 4);
+        		buffer.put(data.getLength(), QRUtil.getLengthInBits(data.mode, typeNumber) );
+        		data.write(buffer);
+        	}
+
+        	// calc num max data.
+        	var totalDataCount = 0;
+        	for (var x = 0; x < rsBlocks.length; x++) {
+        		totalDataCount += rsBlocks[x].dataCount;
+        	}
+
+        	if (buffer.getLengthInBits() > totalDataCount * 8) {
+        		throw new Error("code length overflow. (" + 
+                    buffer.getLengthInBits() + 
+                    ">" +  
+                    totalDataCount * 8 + 
+                    ")");
+        	}
+
+        	// end code
+        	if (buffer.getLengthInBits() + 4 <= totalDataCount * 8) {
+        		buffer.put(0, 4);
+        	}
+
+        	// padding
+        	while (buffer.getLengthInBits() % 8 !== 0) {
+        		buffer.putBit(false);
+        	}
+
+        	// padding
+        	while (true) {
+        		
+        		if (buffer.getLengthInBits() >= totalDataCount * 8) {
+        			break;
+        		}
+        		buffer.put(QRCode.PAD0, 8);
+        		
+        		if (buffer.getLengthInBits() >= totalDataCount * 8) {
+        			break;
+        		}
+        		buffer.put(QRCode.PAD1, 8);
+        	}
+
+        	return QRCode.createBytes(buffer, rsBlocks);
+        };
+
+        QRCode.createBytes = function(buffer, rsBlocks) {
+
+        	var offset = 0;
+        	
+        	var maxDcCount = 0;
+        	var maxEcCount = 0;
+        	
+        	var dcdata = new Array(rsBlocks.length);
+        	var ecdata = new Array(rsBlocks.length);
+        	
+        	for (var r = 0; r < rsBlocks.length; r++) {
+
+        		var dcCount = rsBlocks[r].dataCount;
+        		var ecCount = rsBlocks[r].totalCount - dcCount;
+
+        		maxDcCount = Math.max(maxDcCount, dcCount);
+        		maxEcCount = Math.max(maxEcCount, ecCount);
+        		
+        		dcdata[r] = new Array(dcCount);
+        		
+        		for (var i = 0; i < dcdata[r].length; i++) {
+        			dcdata[r][i] = 0xff & buffer.buffer[i + offset];
+        		}
+        		offset += dcCount;
+        		
+        		var rsPoly = QRUtil.getErrorCorrectPolynomial(ecCount);
+        		var rawPoly = new QRPolynomial(dcdata[r], rsPoly.getLength() - 1);
+
+        		var modPoly = rawPoly.mod(rsPoly);
+        		ecdata[r] = new Array(rsPoly.getLength() - 1);
+        		for (var x = 0; x < ecdata[r].length; x++) {
+                    var modIndex = x + modPoly.getLength() - ecdata[r].length;
+        			ecdata[r][x] = (modIndex >= 0)? modPoly.get(modIndex) : 0;
+        		}
+
+        	}
+        	
+        	var totalCodeCount = 0;
+        	for (var y = 0; y < rsBlocks.length; y++) {
+        		totalCodeCount += rsBlocks[y].totalCount;
+        	}
+
+        	var data = new Array(totalCodeCount);
+        	var index = 0;
+
+        	for (var z = 0; z < maxDcCount; z++) {
+        		for (var s = 0; s < rsBlocks.length; s++) {
+        			if (z < dcdata[s].length) {
+        				data[index++] = dcdata[s][z];
+        			}
+        		}
+        	}
+
+        	for (var xx = 0; xx < maxEcCount; xx++) {
+        		for (var t = 0; t < rsBlocks.length; t++) {
+        			if (xx < ecdata[t].length) {
+        				data[index++] = ecdata[t][xx];
+        			}
+        		}
+        	}
+
+        	return data;
+
+        };
+
+        module.exports = QRCode;
+        BOOK_FILE_END
+        USER node
+        CMD ["node","server.js"]
+  caddy:
+    restart: unless-stopped
+    environment:
+      DOMAIN: "${DOMAIN:?请先设置游戏域名 DOMAIN}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [default, backend]
+    depends_on: [game]
+    build:
+      context: .
+      dockerfile_inline: |
+        # syntax=docker/dockerfile:1
+        FROM caddy:2-alpine
+        COPY <<'BOOK_FILE_END' /etc/caddy/Caddyfile
+        {$$DOMAIN} {
+            encode zstd gzip
+            reverse_proxy game:8787 {
+                header_up X-Real-IP {remote_host}
+            }
+        }
+        BOOK_FILE_END
+networks:
+  backend:
+    internal: true
+volumes:
+  game_data:
+  caddy_data:
+  caddy_config:
